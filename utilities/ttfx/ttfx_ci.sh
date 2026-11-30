@@ -20,8 +20,11 @@ source .buildkite/utilities/build_envs.sh
 TTFX_THREADS="${TTFX_THREADS:-4}"
 export JULIA_CPU_THREADS="${TTFX_THREADS}"
 
-# An optimized build's OS is macosopt
-if [[ "${OS%opt}" != "macos" ]]; then
+# The base build is always a regular one, also when the head is an optimized
+# (macosopt) or from-source (macossrc) build
+BASE_OS="${OS%opt}"
+BASE_OS="${BASE_OS%src}"
+if [[ "${BASE_OS}" != "macos" ]]; then
     echo "The TTFX job only knows how to re-sign and run macOS builds (got ${TRIPLET})" >&2
     exit 1
 fi
@@ -32,6 +35,24 @@ TTFX_SNIPPETS_REPO="${TTFX_SNIPPETS_REPO:-https://github.com/tecosaur/Julia-TTFX
 TTFX_SNIPPETS_REF="${TTFX_SNIPPETS_REF:-main}"
 TTFX_BLOCKS="${TTFX_BLOCKS:-2}"
 TTFX_REPEATS="${TTFX_REPEATS:-3}"
+# Runs of `julia -e ''` per arm and block, before the tasks; 0 skips them
+TTFX_STARTUP_RUNS="${TTFX_STARTUP_RUNS:-30}"
+# Also load each task with every stdlib loaded first; "off" skips that run
+TTFX_STDLIBS="${TTFX_STDLIBS:-on}"
+# Also record the retired instructions and CPU cycles of each task's precompile, load and
+# run, the last two from one more untimed run of the task; "off" skips that
+TTFX_COUNTERS="${TTFX_COUNTERS:-on}"
+# "on" precompiles each task once per arm, in the first block (ttfx_bench.jl
+# --precompile-once). Pull requests do, to halve the job's precompile time, unless they
+# have the `needs TTFX check` label; master and release builds precompile in every
+# block, since their series needs the lower noise.
+if [[ ",${BUILDKITE_PULL_REQUEST_LABELS:-}," == *",needs TTFX check,"* ]]; then
+    TTFX_PRECOMPILE_ONCE="${TTFX_PRECOMPILE_ONCE:-off}"
+elif [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "julia-pr" || "${BUILDKITE_PIPELINE_SLUG:-}" == julia-buildkite* ]]; then
+    TTFX_PRECOMPILE_ONCE="${TTFX_PRECOMPILE_ONCE:-on}"
+else
+    TTFX_PRECOMPILE_ONCE="${TTFX_PRECOMPILE_ONCE:-off}"
+fi
 # Tasks not to run; "none" runs every task in the snippets checkout
 TTFX_EXCLUDE="${TTFX_EXCLUDE:-${TTFX_UTILS}/exclude.txt}"
 # The base build comes from where julia-ci stages its tarballs, or from the promoted
@@ -48,7 +69,9 @@ TTFX_RELEASES_URL="${TTFX_RELEASES_URL:-https://julialang-s3.julialang.org/bin}"
 TTFX_LATEST_RELEASE_API="${TTFX_LATEST_RELEASE_API:-https://api.github.com/repos/JuliaLang/julia/releases/latest}"
 TTFX_VERSIONS_URL="${TTFX_VERSIONS_URL:-${TTFX_RELEASES_URL}/versions.json}"
 # "commit": compare with the regular build of this build's own commit rather than with
-# the merge-base (the nightly optimized build, pipelines/main/misc/ttfx/ttfx_opt.yml)
+# the merge-base (the nightly optimized build, pipelines/main/misc/ttfx/ttfx_opt.yml).
+# "src": compare with the merge-base built from source (a pull request's from-source
+# build, pipelines/main/misc/ttfx/ttfx_src.yml).
 TTFX_BASE="${TTFX_BASE:-}"
 
 rm -rf "${TTFX_DIR}"
@@ -91,9 +114,7 @@ install_julia() {
 
 # The base tarball of a commit: staged by julia-ci below the commit sha, already promoted
 # to the nightlies, or staged by julia-pr when the commit is on a pull request's branch.
-# All are readable anonymously. The base is always a regular build, also when the head
-# is an optimized one.
-BASE_OS="${OS%opt}"
+# All are readable anonymously.
 fetch_base_build() {
     local commit="$1" out="$2"
     local short="${commit:0:${SHORT_COMMIT_LENGTH}}"
@@ -134,90 +155,31 @@ github_repo() {
 }
 TTFX_GITHUB_REPO="${TTFX_GITHUB_REPO:-$(github_repo)}"
 
-# The newest stable release: GitHub's "latest" release of JuliaLang/julia, which is
-# never a prerelease. The release tarballs are named by version below bin/<os>/<arch>/<majmin>/.
-latest_release() {
-    curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" "${TTFX_LATEST_RELEASE_API}" \
-        | sed -n 's/^ *"tag_name": *"v\([0-9][0-9.]*\)".*/\1/p' | head -n1
-}
-
-# The newest patch release of a series such as 1.10, from the list of published versions.
-# Prereleases carry a suffix (1.10.0-rc1), so the pattern leaves them out.
-newest_patch_release() {
-    local series="${1//./\\.}"
-    curl -fsSL --retry 3 "${TTFX_VERSIONS_URL}" \
-        | sed -n "s/^ *\"\(${series}\.[0-9][0-9]*\)\": *{.*/\1/p" \
-        | sort -t. -k3,3n | tail -n1
-}
-
-# The release branch of the next release: the oldest release-x.y branch whose series has
-# no stable release yet. Empty when no such branch exists, e.g. after a release and before
-# the next branch is cut. Only later minors of the current major, or the next major's
-# x.0, count, which keeps out placeholder branches such as release-9.999.
-upcoming_release_branch() {
-    local stable
-    stable="$(curl -fsSL --retry 3 "${TTFX_VERSIONS_URL}" \
-        | sed -n 's/^ *"\([0-9][0-9]*\.[0-9][0-9]*\)\.[0-9][0-9]*": *{.*/\1/p' \
-        | sort -u -t. -k1,1n -k2,2n | tail -n1)"
-    [[ -n "${stable}" ]] || { echo "Could not find a stable release in ${TTFX_VERSIONS_URL}" >&2; return 1; }
-    git ls-remote --heads "https://github.com/${TTFX_GITHUB_REPO}.git" 'refs/heads/release-*' \
-        | sed -n 's|.*refs/heads/release-\([0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
-        | awk -F. -v s="${stable}" 'BEGIN { split(s, v, ".") }
-              ($1 == v[1] && $2 > v[2]) || ($1 == v[1] + 1 && $2 == 0)' \
-        | sort -t. -k1,1n -k2,2n | head -n1
-}
+PUBLISHED_RELEASES_URL="${TTFX_RELEASES_URL}"
+PUBLISHED_LATEST_RELEASE_API="${TTFX_LATEST_RELEASE_API}"
+PUBLISHED_VERSIONS_URL="${TTFX_VERSIONS_URL}"
+PUBLISHED_NIGHTLIES_URL="${TTFX_NIGHTLIES_URL}"
+PUBLISHED_GITHUB_REPO="${TTFX_GITHUB_REPO}"
+# shellcheck source=SCRIPTDIR/../published_julia.sh
+source .buildkite/utilities/published_julia.sh
 
 if [[ -n "${TTFX_RELEASE}" ]]; then
-    if [[ "${TTFX_RELEASE}" == "latest" ]]; then
-        echo "--- Find the latest release"
-        TTFX_RELEASE="$(latest_release)"
-        [[ -n "${TTFX_RELEASE}" ]] || { echo "Could not find the latest release from ${TTFX_LATEST_RELEASE_API}" >&2; exit 1; }
-    elif [[ "${TTFX_RELEASE}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-        echo "--- Find the newest ${TTFX_RELEASE} release"
-        series="${TTFX_RELEASE}"
-        TTFX_RELEASE="$(newest_patch_release "${series}")"
-        [[ -n "${TTFX_RELEASE}" ]] || { echo "Could not find a ${series} release in ${TTFX_VERSIONS_URL}" >&2; exit 1; }
-    elif [[ "${TTFX_RELEASE}" == "branch-nightly" ]]; then
-        echo "--- Find the release branch of the next release"
-        branch="$(upcoming_release_branch)"
-        if [[ -z "${branch}" ]]; then
-            echo "No release branch is ahead of the latest release; nothing to measure"
-            exit 0
-        fi
-        TTFX_RELEASE="${branch}-nightly"
-        skip_missing_nightly=1
-    fi
-    echo "--- Download julia ${TTFX_RELEASE}"
-    if [[ "${TTFX_RELEASE}" =~ ^([0-9]+\.[0-9]+)-nightly$ ]]; then
-        # The newest nightly that the release branch has published
-        release_url="${TTFX_NIGHTLIES_URL}/${S3_BUCKET_PREFIX}/${BASE_OS}/${ARCH}/${BASH_REMATCH[1]}/julia-latest-${BASE_OS}-${ARCH}.tar.gz"
-    else
-        # The releases bucket names macOS "mac" (the nightlies say "macos")
-        case "${TRIPLET}" in
-            aarch64-apple-darwin) release_path="mac/aarch64" release_name="macaarch64" ;;
-            x86_64-apple-darwin)  release_path="mac/x64"     release_name="mac64" ;;
-            *) echo "No release download path known for ${TRIPLET}" >&2; exit 1 ;;
-        esac
-        release_majmin="$(cut -d. -f1-2 <<<"${TTFX_RELEASE}")"
-        release_url="${TTFX_RELEASES_URL}/${release_path}/${release_majmin}/julia-${TTFX_RELEASE}-${release_name}.tar.gz"
-    fi
-    status="$(curl -sSL --retry 3 -o "${TTFX_DIR}/release.tar.gz" -w '%{http_code}' "${release_url}")"
-    # A branch cut in the last day may have no nightly yet; next week's run picks it up
-    if [[ "${status}" == "404" && -n "${skip_missing_nightly:-}" ]]; then
-        echo "No nightly at ${release_url} yet; nothing to measure"
-        exit 0
-    elif [[ "${status}" != "200" ]]; then
-        echo "Could not download ${release_url} (HTTP ${status})" >&2
-        exit 1
-    fi
-    echo "downloaded ${release_url}"
+    published=0
+    download_published_julia "${TTFX_RELEASE}" "${TTFX_DIR}/release.tar.gz" || published=$?
+    case "${published}" in
+        0) TTFX_RELEASE="${PUBLISHED_VERSION}" ;;
+        2) exit 0 ;;
+        *) exit 1 ;;
+    esac
     install_julia "${TTFX_DIR}/release.tar.gz" head
     HEAD_NOTE="julia ${TTFX_RELEASE}"
 else
     echo "--- Download the julia build under test (${SHORT_COMMIT})"
     buildkite-agent artifact download --step "build_${TRIPLET}" "${UPLOAD_FILENAME}.tar.gz" .
     install_julia "${UPLOAD_FILENAME}.tar.gz" head
-    HEAD_NOTE="${TRIPLET}"
+    # shellcheck source=SCRIPTDIR/../build_note.sh
+    source .buildkite/utilities/build_note.sh
+    HEAD_NOTE="$(build_note)"
 fi
 HEAD_JULIA="${ARMS_DIR}/head/bin/julia"
 
@@ -229,12 +191,27 @@ BASE_NOTE=""
 # commit stands in for the merge-base, so the comparison path is exercised too. Either
 # way, a base that is a [ci skip] commit gives way to its nearest ancestor that was built.
 MERGE_BASE=""
+# The self-test compares two julia master commits, which no pull request here changes: a
+# regression between them, or a parent without a build, exits SELF_TEST_INCONCLUSIVE, on
+# which ttfx_macos.yml soft-fails. Anything else (a broken script or tool) still fails.
+SELF_TEST=false
+SELF_TEST_INCONCLUSIVE=75
 if [[ -n "${TTFX_RELEASE}" ]]; then
     : # a release stands alone
 elif [[ "${TTFX_BASE}" == "commit" ]]; then
     BASE_BRANCH="${BUILDKITE_BRANCH:-master}"
     MERGE_BASE="$(git rev-parse HEAD)"
     echo "--- Comparing against the regular ${BASE_BRANCH} build of this commit"
+elif [[ "${TTFX_BASE}" == "src" ]]; then
+    echo "--- Fetch the from-source build of the merge-base"
+    # shellcheck source=SCRIPTDIR/../src_merge_base.sh
+    source .buildkite/utilities/src_merge_base.sh
+    fetch_src_merge_base "${TTFX_DIR}/base.tar.gz"
+    echo "merge-base: ${MERGE_BASE}"
+    MODE="compare"
+    BASE_NOTE="the ${BASE_BRANCH} merge-base built from source"
+    install_julia "${TTFX_DIR}/base.tar.gz" base
+    ARMS=( "base=${ARMS_DIR}/base" "head=${ARMS_DIR}/head" )
 elif [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "julia-pr" && "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]]; then
     BASE_BRANCH="${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-master}"
     echo "--- Find the merge-base with ${BASE_BRANCH}"
@@ -244,9 +221,14 @@ elif [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "julia-pr" && "${BUILDKITE_PULL_REQUES
 elif [[ "${BUILDKITE_PIPELINE_SLUG:-}" == julia-buildkite* ]]; then
     BASE_BRANCH="master"
     MERGE_BASE="$(git rev-parse HEAD^)"
+    SELF_TEST=true
     echo "--- Self-test: comparing against the parent commit ${MERGE_BASE}"
 fi
-if [[ -n "${MERGE_BASE}" ]]; then
+base_unavailable_status=1
+if [[ "${SELF_TEST}" == true ]]; then
+    base_unavailable_status="${SELF_TEST_INCONCLUSIVE}"
+fi
+if [[ -n "${MERGE_BASE}" && "${TTFX_BASE}" != "src" ]]; then
     MODE="compare"
     built="$(nearest_built_commit "${MERGE_BASE}")"
     if [[ -n "${built}" && "${built}" != "${MERGE_BASE}" ]]; then
@@ -275,7 +257,7 @@ if [[ -n "${MERGE_BASE}" ]]; then
                 if (( $(date +%s) >= deadline )); then
                     echo "^^^ +++"
                     echo "The ${BASE_BRANCH} build of the merge-base ${MERGE_BASE:0:10} was not ready after ${TTFX_BASE_WAIT_MINUTES} minutes (state: ${state}); retry this job once it is" >&2
-                    exit 1
+                    exit "${base_unavailable_status}"
                 fi
                 echo "$(date -u +%H:%M:%S)  build of ${MERGE_BASE:0:10} not staged yet (${state}); waiting"
                 sleep 60
@@ -285,7 +267,7 @@ if [[ -n "${MERGE_BASE}" ]]; then
                 # none: not coming
                 echo "^^^ +++"
                 echo "No ${BASE_BRANCH} build of the merge-base ${MERGE_BASE:0:10} to compare against (its build: ${state})" >&2
-                exit 1
+                exit "${base_unavailable_status}"
                 ;;
         esac
     done
@@ -304,22 +286,42 @@ SNIPPETS_COMMIT="$(git -C "${TTFX_DIR}/snippets" rev-parse HEAD)"
 echo "snippets commit: ${SNIPPETS_COMMIT}"
 
 echo "--- Benchmark (${MODE})"
-exclude_args=()
+bench_args=()
 if [[ "${TTFX_EXCLUDE}" != "none" ]]; then
-    exclude_args=( --exclude "${TTFX_EXCLUDE}" )
+    bench_args=( --exclude "${TTFX_EXCLUDE}" )
+fi
+if [[ "${TTFX_STDLIBS}" == "on" ]]; then
+    bench_args+=( --stdlibs )
+fi
+if [[ "${TTFX_PRECOMPILE_ONCE}" == "on" ]]; then
+    bench_args+=( --precompile-once )
+fi
+if [[ "${TTFX_COUNTERS}" == "on" ]]; then
+    bench_args+=( --counters )
 fi
 "${HEAD_JULIA}" --startup-file=no "${TTFX_UTILS}/ttfx_bench.jl" \
-    --tasks "${TTFX_DIR}/snippets/tasks" ${exclude_args[@]+"${exclude_args[@]}"} \
+    --tasks "${TTFX_DIR}/snippets/tasks" ${bench_args[@]+"${bench_args[@]}"} \
     --depot "${TTFX_DIR}/depot" --workdir "${TTFX_DIR}/work" --logdir "${TTFX_DIR}/logs" \
     --blocks "${TTFX_BLOCKS}" --repeats "${TTFX_REPEATS}" \
+    --startup "${TTFX_STARTUP_RUNS}" --startup-results "${TTFX_DIR}/startup.json" \
     --results "${TTFX_DIR}/results.json" --meta "${TTFX_DIR}/results-meta.json" \
     --tracedir "${TTFX_DIR}/trace" --snippets-commit "${SNIPPETS_COMMIT}" \
     "${ARMS[@]}" 2>&1 | tee "${TTFX_DIR}/benchmark.log"
 
 echo "+++ Report"
-compare_args=( --results "${TTFX_DIR}/results.json" --meta "${TTFX_DIR}/results-meta.json"
+# perf.julialang.org gathers every measurement of a julia pull request or commit on one page
+PERF_REF=""
+if [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "julia-pr" && "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]]; then
+    PERF_REF="${BUILDKITE_PULL_REQUEST}"
+elif [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "julia-ci" && -z "${TTFX_RELEASE}" ]]; then
+    PERF_REF="$(git rev-parse HEAD)"
+fi
+compare_args=( --results "${TTFX_DIR}/results.json" --startup "${TTFX_DIR}/startup.json" --meta "${TTFX_DIR}/results-meta.json"
                --head head --report "${TTFX_DIR}/report.md" --json "${TTFX_DIR}/compare.json"
-               --title "TTFX benchmarks: ${HEAD_NOTE}" --url "${BUILDKITE_BUILD_URL:-}#${BUILDKITE_JOB_ID:-}" )
+               --title "TTFX benchmarks (${HEAD_NOTE})" --url "${BUILDKITE_BUILD_URL:-}#${BUILDKITE_JOB_ID:-}" )
+if [[ -n "${PERF_REF}" ]]; then
+    compare_args+=( --perf-url "https://perf.julialang.org/?tab=commit&c=${PERF_REF}" )
+fi
 if [[ "${MODE}" == "compare" ]]; then
     compare_args+=( --base base --base-note "${BASE_NOTE}" )
 fi
@@ -346,6 +348,10 @@ case "${verdict}" in
         ;;
     1)
         annotate "error"
+        # ttfx_compare.jl also exits 1 when it throws; only a finished comparison has a verdict
+        if [[ "${SELF_TEST}" == true ]] && grep -q '"verdict": "regression"' "${TTFX_DIR}/compare.json" 2>/dev/null; then
+            exit "${SELF_TEST_INCONCLUSIVE}"
+        fi
         exit 1
         ;;
     *)
