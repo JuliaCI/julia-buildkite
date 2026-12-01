@@ -3,18 +3,20 @@
 A macOS aarch64 job in the `TTFX` group measures the julia a build produced on the
 [Julia-TTFX-Snippets](https://github.com/tecosaur/Julia-TTFX-Snippets) tasks: for each
 task, precompile time of its packages from a cleared cache, then the task script's load
-time and run time, in fresh processes. The task definitions come from the snippets
+time and run time, in fresh processes. Before the tasks it times julia's own startup, with
+`-e ''` and to the REPL's first prompt. The task definitions come from the snippets
 repository's `main` branch at job time; everything that runs them lives here.
 
 | file | role |
 |---|---|
-| `pipelines/main/misc/ttfx/` | the group launcher (registered in `render_launch_pipeline.py`), the macOS job, and its release and optimized-build variants |
+| `pipelines/main/misc/ttfx/` | the group launcher (registered in `render_launch_pipeline.py`), the macOS job, and its release, optimized-build and from-source-build variants |
 | `ttfx_launch.sh` | the launch step: decides whether this build is measured, uploads the job |
 | `paths.txt` | the paths a pull request must touch to be measured without the label |
 | `ttfx_ci.sh` | the job: fetch the builds, check out the snippets, benchmark, compare, report |
-| `ttfx_bench.jl` | the driver: interleaved ABBA measurement, one record per task, arm and block, and the trace-compile and invalidation runs |
-| `ttfx_invalidations.jl` | loaded by a task script in the invalidation run: summarizes the invalidations of its load and run phases |
+| `ttfx_bench.jl` | the driver: interleaved ABBA measurement, one record per task, arm and block, and the untimed counter, trace and invalidation runs |
+| `ttfx_invalidations.jl` | loaded by a task script in the untimed trace run: summarizes the invalidations of its load and run phases |
 | `ttfx_compare.jl` | the verdict and the markdown report |
+| `ttfx_metrics.jl` | the compared metrics and their thresholds, shared by the driver and the comparison |
 | `ttfx_build_state.jl` | whether a commit's julia-ci build is pending, done, failed or absent |
 | `exclude.txt` | tasks not measured; every other task in the checkout is |
 
@@ -25,6 +27,8 @@ repository's `main` branch at job time; everything that runs them lives here.
 | `julia-pr` (pull requests) | only when the pull request touches a path in `paths.txt` (`src/`, `Compiler/`, `base/loading.jl`, `base/precompilation.jl`), or has the `needs TTFX check` label | comparison: the pull request's build against the build of its merge-base (master's, or the base pull request's when stacked) |
 | `julia-ci` (master, release branches) | every build | absolute: the build alone |
 | `julia-ci` (the daily schedule) | the optimized macOS aarch64 build | comparison: the optimized build against the regular build of the same commit |
+| `julia-ci` (the daily schedule) | the from-source macOS aarch64 build | comparison: the from-source build against the regular build of the same commit |
+| `julia-pr` (pull requests with the `needs extended CI` or `needs source build` label) | the from-source macOS aarch64 build | comparison: the from-source build against the merge-base built from source |
 | `julia-ci` (the weekly `TTFX_RELEASE` schedule) | the newest stable release, the LTS, and the next release's nightly | absolute: each release alone, as a reference |
 | `julia-buildkite-ci` (this repository's self-test) | every build | comparison: the julia master commit under test against its parent |
 
@@ -34,9 +38,9 @@ paths in `paths.txt`; when nothing there changed it prints why and uploads no jo
 target branch cannot be fetched or the merge-base found, the job runs rather than being
 skipped on a guess. The `TTFX` commit status is the job's own, so a pull request that is
 not measured shows none. Buildkite records the labels when it creates a build, and a rebuild
-from the Buildkite UI keeps those of the build it repeats, so when the label is not among
-them the launch step asks GitHub for the pull request's current labels. Adding the label and
-rebuilding is therefore enough. If GitHub cannot be reached, the paths decide.
+from the Buildkite UI keeps those of the build it repeats, so the launch step asks GitHub
+for the pull request's current labels. Adding the label and rebuilding is therefore enough.
+If GitHub cannot be reached, it goes by the labels Buildkite recorded.
 
 ## Comparison mode: pull requests (julia-pr)
 
@@ -62,19 +66,72 @@ sample clears compiled code and the JIT object cache, precompiles once, loads th
 project's packages once in an untimed process (and clears the object cache again), then runs the
 task script `TTFX_REPEATS` times (three) in fresh processes: the first run is the cold
 measurement, the later ones hit whatever caches the first populated. The script then runs
-`TTFX_REPEATS` more times with the GC disabled (see the artifact table below). After the timed runs
-of block 1 the script runs once more per arm, not timed, with `--trace-compile` and
-`--trace-compile-timing`; those logs are the `trace-compile.tar.gz` artifact. The depot
+`TTFX_REPEATS` more times with the GC disabled (see the artifact table below), and once
+in a copy of the project that has every stdlib added and loaded first (below). After the timed runs
+of block 1 the script runs once more per arm, not timed, tracing compilation from its
+first marker to its last as `@trace_compile` does (every method compiled, and how long
+it took; Julia 1.12 and later) and logging invalidations over the same span (below);
+the traces are the `trace-compile.tar.gz` artifact. The depot
 holds packages and artifacts only; the agent user's own depot is not on the path.
+
+The driver keeps one idle process of every arm running for as long as it measures. A
+build that a live process already has mapped starts with less work in the kernel, and the
+driver itself runs on the head build, so without them only the head had that: on the
+agents every head `julia -e ''` took about 8 M instructions (1%) fewer than the same build
+as the base, and about 0.5% less time, whatever the pull request changed.
+
+Before the tasks, each arm starts julia `TTFX_STARTUP_RUNS` times (30) per block, the arms
+alternating from run to run: `julia --startup-file=no -e ''`, timed by the driver from
+spawning the process to its exit, and an interactive julia on a pseudo-terminal, timed
+from spawning it to its first `julia> ` prompt (then sent `exit()`, untimed). Each arm's
+first run of a block is not timed, since it pages the build in from disk. The median of a
+block's runs is that block's sample, and the two are compared as the `startup` and
+`startup to REPL prompt` metrics of a task named `julia/startup`, which has no suite
+geomean.
+
+Precompiling is most of the job's time, and on a pull request each task is precompiled
+once per arm, in block 1 (`TTFX_PRECOMPILE_ONCE`, ttfx_bench.jl `--precompile-once`).
+The arm's package images are moved aside after that sample and back into the depot for
+its sample in block 2, which measures load and run from them and records no precompile
+time. A task whose block-1 precompile times differ by more than the precompile threshold
+and floor is precompiled again in block 2: only those could be judged a regression or an
+improvement, which needs every block to agree. So that neither arm always precompiles
+first, the arm order also alternates from task to task (`base head head base`, then
+`head base base head`). The first precompile of a task in a job can be slow (GMT's is
+about 8% slower), and the second block keeps that from becoming a verdict. Master and release
+builds keep a precompile in every block, since their series is read commit to commit,
+and so does a pull request with the `needs TTFX check` label; the report says so when
+precompile was measured once.
 
 A task's metric is a robust regression when the head samples are all slower than every
 base sample, every block's head/base ratio exceeds the metric's threshold, and the
-difference clears an absolute floor; improvements are the mirror image. Load and run are
-judged twice, as measured and from the repeats with the GC off, and either counts: a
-difference that only shows with the GC on was GC pauses, one that only shows with it off
-was hidden by them. Per metric,
+difference clears an absolute floor; improvements are the mirror image. The warm
+repeats load the packages again, so their `load+run (warm)` is mostly that load, which is
+judged already as `load (cold)`: it is reported and not judged (its verdicts are `same`,
+marked `diagnostic`), and the run phase alone of them is judged as `run (warm)`. Load,
+run and the warm run are
+judged twice, as measured and from the repeats with the GC off (the stdlibs-first load
+and run with their GC time subtracted), and either counts: a difference that only shows with the
+GC on was GC pauses, one that only shows with it off was hidden by them. The exception is a collection that moved between the phases: when
+a load or run difference shows with the GC on only, and that phase's change in GC time
+is at least half offset by the opposite change in the other phase, the report lists it
+under "GC moved between load and run" and it does not count. A build can also move work
+from startup into the first package load, as one that faults in system image pages on first
+use instead of at startup does. So each task also has `startup+load (cold)`, from spawning the
+process to the end of its load phase, and a load difference whose task's time before
+the first marker changed the opposite way by at least half as much is listed under "Moved
+between startup and load" and does not count, unless startup+load changed the same way.
+The suite's load geomean is treated likewise: the median task's time before the first marker
+must have moved the other way by at least half the median task's load change, since a fixed
+shift weighs most in the shortest tasks while a sum is dominated by the longest. Per metric,
 the geometric mean of the ratios over the suite is judged per block against a tighter
-threshold, which catches a small cost spread across every package. Thresholds are the
+threshold, which catches a small cost spread across every package. A suite load or run
+difference that shows with the GC on only, while the suite's GC time moved the other way
+in the other phase, counts only when the geomean of load and run added together changed
+the same way beyond the load threshold. The stdlibs-first suite (below) counts with its GC
+time taken out only. Precompile is judged
+on the blocks that measured it; on a pull request its suite geomean is a single one, of
+each task's fastest head sample over its fastest base sample. Thresholds are the
 `METRICS` table in `ttfx_compare.jl`. A task that fails on head and passes on base is a
 regression; one that fails on both is listed in `compare.json` and left out of the
 verdict. A task stops at its first failed sample rather than finishing its blocks, and
@@ -87,7 +144,9 @@ the job runs the pull request's own code, so it holds no GitHub token.
 
 In this repository's own self-test pipeline the commit under test is a julia master
 commit, and its parent stands in for the merge-base (or, past `[ci skip]` commits, its
-nearest built ancestor), so the same path runs there.
+nearest built ancestor), so the same path runs there. No pull request here changes those
+commits, so a regression between them, or a parent without a build, soft-fails the job
+(exit status 75). A failing script or `ttfx_compare.jl` still fails it.
 
 ## Absolute mode: master and release branches (julia-ci)
 
@@ -98,15 +157,20 @@ else:
 
 | artifact | content |
 |---|---|
-| `ttfx/results.json` | records: `arm, package, task, block, order, status, error, precompile_time, load_times, run_times, total_times, load_stats, run_stats, load_times_gcoff, run_times_gcoff, total_times_gcoff, load_stats_gcoff, run_stats_gcoff, gc_after_load, error_gcoff, invalidations, packages_hash` |
+| `ttfx/results.json` | records: `arm, package, task, block, order, status, error, precompile_time, load_times, run_times, total_times, load_stats, run_stats, load_times_gcoff, run_times_gcoff, total_times_gcoff, load_stats_gcoff, run_stats_gcoff, gc_after_load, error_gcoff, invalidations, packages_hash, precompile_time_stdlibs, load_times_stdlibs, run_times_stdlibs, total_times_stdlibs, load_stats_stdlibs, run_stats_stdlibs, error_stdlibs, preload_times, precompile_counters, precompile_counters_stdlibs, load_counters, run_counters, error_counters` |
+| `ttfx/startup.json` | the startup records: `arm, package, task, block, order, status, error, packages_hash, startup_times, startup_repl_times, error_repl, startup_instructions, startup_cycles, startup_repl_instructions, startup_repl_cycles`, every timed run of the block |
 | `ttfx/results-meta.json` | the builds (`arms.<label>`: version, commit, date, CPU threads seen), machine, settings, task list, snippets commit, Buildkite build |
 | `ttfx/report.md`, `ttfx/compare.json` | the report and, on pull requests, the per-task and suite verdicts |
 | `ttfx/benchmark.log` | the driver's log |
 | `ttfx/logs/*.log` | full stdout and stderr of every subprocess that failed |
-| `ttfx/trace-compile.tar.gz` | `trace/<Package>-<Task>-<arm>.log`: the `--trace-compile --trace-compile-timing` output of one extra run of the task script per task and arm, after the timed runs of block 1 and not timed itself |
+| `ttfx/trace-compile.tar.gz` | `trace/<Package>-<Task>-<arm>.log`: the `--trace-compile --trace-compile-timing` lines of one extra run of the task script per task and arm, from its first marker to its last, after the timed runs of block 1 and not timed itself |
 
-`load_times[1]` and `run_times[1]` are the cold numbers; `precompile_time` is one
-sample per record, take the minimum over blocks for a task.
+`load_times[1]` and `run_times[1]` are the cold numbers; `preload_times` holds, per repeat,
+the time from spawning the process to the script's first marker (the script reports when
+that marker ran, and the processes share the wall clock), so `preload_times[1] +
+load_times[1]` is startup+load; `precompile_time` is one
+sample per record, take the minimum over blocks for a task. On a pull request it is null
+after block 1, as is `precompile_time_stdlibs`, unless the task precompiled again.
 `load_stats` and `run_stats` hold, per repeat, what `@time` reports besides wall time for
 that phase: `gc_time`, `gc_pauses`, `gc_full`, `allocd` (bytes), `compile_time` and
 `recompile_time` (seconds). The driver gets them by running an instrumented copy of the
@@ -130,8 +194,7 @@ do not affect `status`; if one fails (a task that allocates
 too much to run without collection, say) the message is kept in `error_gcoff` and the
 normal numbers stand.
 
-After the trace run each task script runs once more per arm, also untimed, logging
-invalidations from the script's first marker to its last (the logs
+The same untimed run logs invalidations from the script's first marker to its last (the logs
 `SnoopCompileCore.@snoop_invalidations` reads, without the package). `invalidations` in
 the block 1 record holds, for the `load` and `run` phases: `invalidated`, the
 MethodInstances whose compiled code was dropped; `by_definition`, those invalidated by a
@@ -139,8 +202,94 @@ method definition, and `definitions`, how many definitions invalidated anything;
 `rejected_at_load`, package-image code not reinstated on load because an edge no longer
 holds; and `top_definitions` and `top_rejected`, the five causes with the most, as
 `[method, count]`. Logging slows loading by up to a sixth, so it is kept out of the timed
-runs, and out of the trace run so the summary's own compilation stays out of the trace. The
+runs; the summary is compiled after tracing stops, so it stays out of the trace. The
 counts are deterministic for a given build and set of package versions.
+
+The driver also records retired instructions and CPU cycles (`TTFX_COUNTERS`, on by
+default), which follow the work a build does rather than how long the machine took over
+it, so the instructions repeat far more closely than the times do. macOS on Apple
+silicon counts both for every thread and lets a process read them without privileges; on
+any other system the fields are null.
+
+`precompile_counters` is `{instructions, cycles, processes}` over every process of the
+precompile: the process that runs `Pkg.precompile()` (its startup and loading of Pkg
+included), the worker it starts per package and the linkers those start. Precompilation
+runs several workers at a time, so its wall time also depends on how the work was
+scheduled, which these do not. The kernel does not add a process's counters to its
+parent's when it exits, so the driver walks the process tree every 2 ms while the
+precompile runs (`proc_listchildpids`, `proc_pid_rusage`) and keeps the last reading of
+each process. The total misses what each process did after its last reading, about a
+thousandth of the whole. In a test on a quiet machine, three precompiles of one project
+by the same build agreed within 0.01% in instructions and within 3% in wall time.
+`processes` is how many were seen. `precompile_counters_stdlibs` is the same for the precompile of the
+stdlibs copy. Both are null where `precompile_time` is.
+
+`load_counters` and `run_counters` are `{instructions, cycles, process_instructions,
+process_cycles}` over the load and run phases of one more run of the instrumented script
+(`TTFX_COUNTERS=on`), after the GC-off repeats and as cold as the first of them. The first
+two are those of the script's own thread (`thread_selfcounts`), where everything julia
+does for it runs: loading, inference, code generation and the GC, which has no threads
+of its own when julia runs with one. The `process_` ones add every other thread of the
+process. They are recorded to tell when a task does work elsewhere, and are not the ones
+to compare: in a short phase they are several times the script's own and vary from run to
+run (OpenBLAS's threads, for one, spin for a while after LinearAlgebra starts them). Reading the counters takes a `ccall`, which julia compiles, and the
+script compiles it before its first marker, so this run's load has lost the few
+milliseconds the first compilation costs. That is why the run is a separate, untimed
+one and the timed runs read no counters. In the same test the run phase's instructions
+agreed within 0.1% from run to run and the load phase's within 1%, about as far as its
+wall time. A failure of this run is kept in `error_counters` and does not affect
+`status`.
+
+Startup has them too, in the startup records, as the whole process's counts: startup has
+no thread of the script's to single out, and the REPL starts on a thread of its own.
+`startup_instructions` and `startup_cycles` are those of one more `julia -e ''` after
+each timed one, from its start to its exit. Only the kernel has them once the process
+has exited, so that run goes through `/usr/bin/time -l`, which reads them as it reaps
+the process; the timed run must not have that extra process around it.
+`startup_repl_instructions` and `startup_repl_cycles` are those of each timed REPL run
+up to its prompt, read by the driver from outside the moment it sees the prompt, which
+costs the measured process nothing. As with the times, take a block's median: single
+REPL runs differed by up to 13% in the test, the block medians by 0.1% (0.2% for
+`-e ''`, whose median times differed by 17%).
+
+A comparison reports the instructions and does not judge them: what change in them is a
+regression has yet to be learnt from the data. `compare.json` has each task's head/base
+ratios per block as the metrics `precompile_instructions`, `load_instructions` and
+`run_instructions` (and `startup_instructions` and `startup_repl_instructions` of the
+`julia/startup` task), each with verdict `same`, and their geomeans over the tasks under
+the same keys of `suite`, marked `diagnostic` so they count for nothing. The report has
+them in one line, per block. The cycles are in the records only.
+
+Each task also runs in a second copy of its project, with every stdlib of the build added as
+a dependency and imported before the first marker (`TTFX_STDLIBS`, on by default). Each
+task alone loads few methods from outside its own dependencies, so it rarely takes the
+slower path a package image's edges and activations take when other packages have added
+methods to the functions they use. A user who loads several unrelated packages hits that
+path, and this run reproduces it cheaply: the stdlibs are already precompiled. They are
+added to the project rather than loaded from the stdlib directory, so the extensions they
+trigger are precompiled with everything else and each stdlib loads at its resolved
+version. After the normal and GC-off repeats, the copy is precompiled and loaded once,
+untimed, and the task runs once, cold: `load_times_stdlibs`, `run_times_stdlibs` and
+their stats. They are compared as `load (stdlibs first)` and `run (stdlibs first)`, with
+the thresholds of the normal load and run. There is no GC-off repeat of this run, so each
+phase's GC time is subtracted to stand in for one; they are judged like the GC-off load
+and run, including the check for a collection that moved between them. The GC time is
+read just outside the phase's clocks, so a collection that starts as the clock stops can
+outlast the phase; such a task is not judged with the GC off for that phase.
+`precompile_time_stdlibs` is recorded but not compared: it follows the task's own
+precompile in the same depot, so it is mostly the extensions the stdlibs trigger, and a
+large value means adding them changed the resolved versions. A failure here is kept in `error_stdlibs` and does not
+affect `status`.
+
+The stdlibs-first suite geomeans count with the GC time taken out only; the GC-on ones
+are reported but not counted. With every stdlib loaded the heap sits near a collection
+trigger, so a small allocation difference decides whether one collection (about 25 ms on
+an M2) falls inside a task's phase, in the other phase or after the last marker, the same
+way in every block. For a phase of a few milliseconds that is a 2-3x ratio, which the
+geomean weighs like any other task's: in julia-buildkite-ci build 482, three such tasks
+moved the load geomean by 9% between two builds that differed only in the build tools'
+manifests. A GC cost spread over the suite is still caught by the plain load and run
+suites, but not one that only shows with every stdlib loaded.
 
 ## Release reference: the weekly schedule (julia-ci)
 
@@ -170,6 +319,10 @@ two, and in the day or so before a new branch has a nightly, the job measures no
 passes. The nightly is the `julia-latest` tarball below the series in the nightlies
 bucket; `TTFX_RELEASE=1.14-nightly` names a branch directly.
 
+The same build runs the runtime benchmarks on the same three julias
+(`utilities/runtime_benchmarks/README.md`); the resolution and download live in
+`utilities/published_julia.sh`, shared by both jobs.
+
 The jobs' labels and keys (`:macos: TTFX release <triplet>`, `ttfx_release_<triplet>`;
 `:macos: TTFX lts <triplet>`, `ttfx_lts_<triplet>`; `:macos: TTFX branch nightly <triplet>`,
 `ttfx_branch_nightly_<triplet>`) differ from the master job's, which is how julia-ci-timing
@@ -195,15 +348,46 @@ the job is `soft_fail`, so it never fails the nightly, and it posts no commit st
 (`:macos: TTFX opt <triplet>`, `ttfx_opt_<triplet>`) keep it apart for julia-ci-timing,
 which draws the optimized build next to the master series with the paired difference.
 
+## From-source builds: LLVM changes (the schedule, `needs source build`, `needs extended CI`)
+
+The scheduled workloads include a macOS aarch64 build with `USE_BINARYBUILDER=0`
+(`aarch64-apple-darwinsrc`, `pipelines/scheduled/platforms/build_macos.schedule.arches`),
+which builds LLVM from `deps/llvm.version` rather than using the LLVM_jll. A few
+dependencies still come from BinaryBuilder: OpenBLAS, SuiteSparse and
+CompilerSupportLibraries, as the macOS agents have no Fortran compiler, and nghttp2, as
+they have no pkg-config. It is how an LLVM patch can be measured before BinaryBuilder has
+built it: add the `needs source build` label (or `needs extended CI`, which also runs
+the other scheduled workloads). After the build, a job in the `TTFX` group
+(`pipelines/main/misc/ttfx/ttfx_src.yml`) measures it in the comparison mode.
+
+On a pull request (`TTFX_BASE=src`) the base is the merge-base built from source in the
+same way, so that how the dependencies were built cancels out. The Source Build group
+gets a `build_aarch64-apple-darwinsrc_merge_base` job for it
+(`utilities/build_julia_merge_base.sh`): it finds the merge-base as the TTFX job does,
+records it in the build meta-data, and builds it with the flags of the same arches row.
+When the nightly schedule has staged a from-source build of that commit, the job uses it
+and builds nothing. The merge-base build is a Buildkite artifact only, since staging is
+keyed by the pull request's commit.
+
+The daily schedule has no merge-base, so there the renderer sets `TTFX_BASE=commit` and
+the base is the regular build of the same commit. Part of that difference is how the
+dependencies were built, which is what the pull request comparison leaves out. The job
+is `soft_fail` and posts no commit status; the builds are not, like the Linux source
+build. Its label and key (`:macos: TTFX src <triplet>`, `ttfx_src_<triplet>`)
+keep it apart for julia-ci-timing.
+
 ## Knobs
 
 Environment variables on the job: `TTFX_EXCLUDE` (default `exclude.txt`, or `none`),
 `TTFX_BLOCKS` (2), `TTFX_REPEATS` (3), `TTFX_THREADS` (4: the `JULIA_CPU_THREADS` of the
-measured processes, whatever the host's width), `TTFX_BASE_WAIT_MINUTES` (20),
+measured processes, whatever the host's width), `TTFX_STARTUP_RUNS` (30, or 0 to skip), `TTFX_STDLIBS` (`on`, or `off`), `TTFX_COUNTERS` (`on`, or `off`), `TTFX_PRECOMPILE_ONCE`
+(`on` on pull requests without the `needs TTFX check` label and on the self-test, `off`
+elsewhere), `TTFX_BASE_WAIT_MINUTES` (20),
 `TTFX_SNIPPETS_REPO` and `TTFX_SNIPPETS_REF`, `TTFX_RELEASE` (`latest`, a series such as
-`1.10`, a release branch's nightly such as `1.14-nightly`, `branch-nightly`, or a version; unset measures the build), `TTFX_BASE` (`commit` compares with the regular build of the
+`1.10`, a release branch's nightly such as `1.14-nightly`, `branch-nightly`, or a version; unset measures the build), `TTFX_BASE` (`src` compares with the merge-base built from source; `commit` compares with the regular build of the
 same commit; unset uses the merge-base on pull requests), `TTFX_RELEASES_URL` and
 `TTFX_LATEST_RELEASE_API`, `TTFX_VERSIONS_URL`; on the
 launch step, `TTFX_PATHS` (default `paths.txt`). The job's budget is the sum of the tasks' precompile times, times two arms,
-times the blocks, plus two untimed runs of every task script per arm, plus package
+times the blocks (one block with `TTFX_PRECOMPILE_ONCE=on`), plus one untimed run of every task script per arm, plus the counter run and the stdlibs-first
+run of every sample, plus package
 downloads: exclude tasks before raising the timeout.
