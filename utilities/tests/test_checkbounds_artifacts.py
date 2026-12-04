@@ -354,13 +354,35 @@ elif "checkbounds-pkgimages" in args:
 
     RELEASE_PLATFORMS = ("linux-x86_64", "linux-i686", "linux-aarch64", "mac64", "macaarch64", "win64", "freebsd-x86_64")
 
-    def release_fixtures(self, checkbounds):
-        for platform in self.RELEASE_PLATFORMS:
+    def release_fixtures(self, checkbounds, version="1.14.0", platforms=RELEASE_PLATFORMS):
+        for platform in platforms:
             for ext in ("tar.gz", "checkbounds.tar.gz") if checkbounds else ("tar.gz",):
                 for signature in ("", ".asc"):
-                    self.write(self.stage / f"julia-1.14.0-{platform}.{ext}{signature}", "archive")
+                    self.write(self.stage / f"julia-{version}-{platform}.{ext}{signature}", "archive")
             for ext in (("dmg",) if platform.startswith("mac") else ("exe", "zip") if platform.startswith("win") else ()):
-                self.write(self.stage / f"julia-1.14.0-{platform}.{ext}", "installer")
+                self.write(self.stage / f"julia-{version}-{platform}.{ext}", "installer")
+
+    def test_release_promotion_keeps_win32_before_1_14(self):
+        # Promotion runs from main for every release branch; only 1.14 and
+        # later stopped publishing 32-bit Windows.
+        self.write(self.work / "Makefile", "")
+        self.env["BUILDKITE_BRANCH"] = "v1.13.2"
+        self.release_fixtures(checkbounds=False, version="1.13.2",
+                              platforms=self.RELEASE_PLATFORMS + ("win32",))
+        self.run_script("promote_release.sh")
+        x86 = self.output / "julialang2/bin/winnt/x86/1.13"
+        for name in ("julia-1.13.2-win32.exe", "julia-1.13.2-win32.zip", "julia-1.13.2-win32.tar.gz",
+                     "julia-1.13.2-win32.tar.gz.asc", "julia-1.13-latest-win32.exe"):
+            self.assertTrue((x86 / name).is_file(), name)
+        manifest = (self.output / "julialang2/bin/checksums/julia-1.13.2.sha256").read_text()
+        self.assertIn("julia-1.13.2-win32.exe", manifest)
+
+    def test_release_promotion_drops_win32_from_1_14(self):
+        self.write(self.work / "Makefile", "")
+        self.env["BUILDKITE_BRANCH"] = "v1.14.0-beta2"
+        self.release_fixtures(checkbounds=False, version="1.14.0-beta2")
+        self.run_script("promote_release.sh")
+        self.assertFalse((self.output / "julialang2/bin/winnt/x86").exists())
 
     def test_release_promotion_includes_companions_and_checksums(self):
         self.write(self.work / "Makefile", "checkbounds-pkgimages:\n")
