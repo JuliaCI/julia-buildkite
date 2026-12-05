@@ -304,7 +304,41 @@ function run_timed(cmd::Cmd, timeout::Float64; tree::Union{Nothing,TreeCounters}
     end
     wait(proc)
     poller === nothing || wait(poller)
+    wait_script_caches(cmd)
     return out, String(take!(err)), success(proc) && !timed_out[], timed_out[]
+end
+
+# Julia's script cache (JuliaLang/julia#65489) leaves a detached process behind a script run,
+# which writes the cache into the depot after the run exits and holds a lock on its
+# `ScriptCache_*.lock` file until it is done. Waiting for it keeps it from sharing the CPU with
+# the next sample, and from writing into a depot that is being cleared.
+function wait_script_caches(cmd::Cmd)
+    env = something(cmd.env, String[])
+    i = findfirst(e -> startswith(e, "JULIA_DEPOT_PATH="), env)
+    i === nothing && return
+    depot = first(split(chopprefix(env[i], "JULIA_DEPOT_PATH="), Sys.iswindows() ? ';' : ':'))
+    compiled = joinpath(depot, "compiled")
+    isdir(compiled) || return
+    deadline = time() + 600
+    for dir in readdir(compiled; join = true), f in (isdir(dir) ? readdir(dir; join = true) : String[])
+        startswith(basename(f), "ScriptCache_") && endswith(f, ".lock") || continue
+        while time() < deadline && lock_held(f)
+            sleep(0.05)
+        end
+    end
+end
+
+function lock_held(path::String)
+    Sys.iswindows() && return false
+    fd = ccall(:open, Cint, (Cstring, Cint), path, 0) # O_RDONLY
+    fd < 0 && return false
+    try
+        held = ccall(:flock, Cint, (Cint, Cint), fd, 2 | 4) != 0 # LOCK_EX | LOCK_NB
+        held || ccall(:flock, Cint, (Cint, Cint), fd, 8) # LOCK_UN
+        return held
+    finally
+        ccall(:close, Cint, (Cint,), fd)
+    end
 end
 
 # Where the full output of failed subprocesses goes; the record keeps only a summary.
