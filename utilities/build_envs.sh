@@ -52,8 +52,9 @@ case "${ARCH?}" in
             "generic"
             # AVX2 level (Haswell and Zen onwards) that clones all functions
             "x86-64-v3,clone_all"
-            # AVX-512 level that is a diff of the AVX2 level
-            "x86-64-v4,base(1)"
+            # AVX-512 level of Ice Lake and Zen 4 onwards, as a diff of the AVX2 level.
+            # Skylake-X and Cascade Lake lack these extensions and use the AVX2 level.
+            "x86-64-v4,+avx512vbmi,+avx512vbmi2,+avx512bitalg,+avx512vpopcntdq,+avx512vnni,+avx512ifma,+gfni,+vaes,+vpclmulqdq,+pclmul,+aes,base(1)"
         )
         ;;
     i686)
