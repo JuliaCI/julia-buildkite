@@ -23,7 +23,6 @@ PUBLISHED_TRIPLETS = [
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
     "x86_64-w64-mingw32",
-    "i686-w64-mingw32",
     "x86_64-unknown-freebsd",
 ]
 
@@ -71,11 +70,32 @@ ALL_OPT_TRIPLETS = sorted(OPT_TRIPLETS + ("i686-linux-gnuopt",))
 # A pull request with the `needs extended CI` label
 EXTENDED_PR = {"BUILDKITE_PULL_REQUEST": "123",
                "BUILDKITE_PULL_REQUEST_LABELS": "bugfix,needs extended CI"}
+# A pull request with the `needs source build` label
+SOURCE_PR = {"BUILDKITE_PULL_REQUEST": "123",
+             "BUILDKITE_PULL_REQUEST_LABELS": "needs source build"}
 
 
 def publish_group(output):
     """The text of the trailing Publish group."""
     return output[output.index('  - group: "Publish"'):]
+
+
+def trigger_dependencies(output):
+    """{PUBLISH_TARGET: [depends_on keys]} of the publish triggers, those of the
+    Publish group and those the soft-failing builds upload."""
+    triggers = re.split(r'(?m)^      - trigger: ', publish_group(output))[1:]
+    triggers += [base64.b64decode(m).decode() for m in
+                 re.findall(r'(?m)^          PUBLISH_TRIGGER: "([^"]+)"$', output)]
+    return {re.search(r'PUBLISH_TARGET: "([^"]+)"', t).group(1):
+            re.findall(r'(?m)^          - "([^"]+)"$', t) for t in triggers}
+
+
+def job_keys(output, *groups):
+    """The step keys of the given groups, in order."""
+    blocks = re.split(r'(?m)^(?=  - group: )', output)
+    return [key for block in blocks
+            if any(block.startswith(f'  - group: "{g}"') for g in groups)
+            for key in re.findall(r'(?m)^        key: "?([^"\s]+)"?\s*$', block)]
 
 
 def depends_on(*keys):
@@ -112,10 +132,11 @@ class RenderLaunchPipelineTests(unittest.TestCase):
         self.assertNotIn('group: "Build"', output)
         self.assertNotIn('group: "Test"', output)
 
-        self.assertEqual(output.count('key: "build_'), 13)
+        self.assertEqual(output.count('key: "build_'), 14)
         self.assertEqual(output.count('key: "test_'), 9)
-        self.assertEqual(output.count("soft_fail: false"), 11)
-        self.assertEqual(output.count("soft_fail: true"), 12)  # the tests, TTFX opt, riscv64
+        self.assertEqual(output.count("soft_fail: false"), 12)
+        # the tests, riscv64, TTFX opt, and the source build's TTFX and runtime benchmarks
+        self.assertEqual(output.count("soft_fail: true"), 14)
         self.assertEqual(
             output.count('depends_on:\n          - "build_x86_64-linux-gnusrcassert"'),
             2,
@@ -168,8 +189,8 @@ class RenderLaunchPipelineTests(unittest.TestCase):
         # Check the new platform's rendered jobs, including agent routing and
         # sandbox images: aggregate job counts alone cannot catch a wrong arch.
         for job, image, tag, treehash, timeout, soft_fail in (
-            ("build", "package_linux", "v8.8", "52b733db5ed13474c82a64dcacfef1291b5c7725", 420, "false"),
-            ("test", "tester_linux", "v8.5", "c5927d46d70cb83c9baa94c0886c049998beb7cc", 165, "true"),
+            ("build", "package_linux", "v8.14", "d9b875772d8c569935492b36580bd7658ff99b13", 420, "false"),
+            ("test", "tester_linux", "v8.14", "6c552b9856386db27dd2ed365233fea2e15bbdd3", 165, "true"),
         ):
             with self.subTest(job=job):
                 match = re.search(
@@ -243,13 +264,13 @@ class RenderLaunchPipelineTests(unittest.TestCase):
             r'.*?(?=^      - label:|^  - group:|\Z)',
             output, re.M | re.S,
         ).group()
-        self.assertIn('image: "juliapackaging/package-windows-x86_64:v8.10"', build)
+        self.assertIn('install_toolchain.jl \\\n'
+                      '                          "package_windows.x86_64.v8.14" '
+                      '"c1ee19169e6c3ddc16a28d609a00245aa5241a78"', build)
         self.assertIn('timeout_in_minutes: 270', build)
         self.assertIn('soft_fail: false', build)
         self.assertIn('TRIPLET: "x86_64-w64-mingw32opt"', build)
         self.assertIn('JULIA_CI_BUILD_MODE: "opt"', build)
-        # The Docker plugin must forward the mode into the build container.
-        self.assertRegex(build, r'environment:\n(?:.*\n)*?\s+- "JULIA_CI_BUILD_MODE"')
         test = re.search(
             r'^      - label: ":windows: test x86_64-w64-mingw32opt"\n'
             r'.*?(?=^      - label:|^  - group:|\Z)',
@@ -257,6 +278,47 @@ class RenderLaunchPipelineTests(unittest.TestCase):
         ).group()
         self.assertIn('timeout_in_minutes: 225', test)
         self.assertIn('soft_fail: true', test)
+
+    def test_windows_builds_use_one_toolchain(self):
+        # Every Windows job that builds Julia installs a toolchain tree into the julia
+        # plugin's depot and runs under toolchain.sh; those of one branch pin the same tree.
+        output = render(**EXTENDED_PR)
+        steps = re.findall(
+            r'^      - label: ":windows: (?:build|coverage) .*?(?=^      - |^  - group:|\Z)',
+            output, re.M | re.S)
+        labels = [step.splitlines()[0] for step in steps]
+        self.assertEqual(len(steps), 4, labels)  # build, nogpl, opt, coverage
+        pins = set()
+        for label, step in zip(labels, steps):
+            with self.subTest(label):
+                pin = re.search(r'install_toolchain\.jl \\\n\s+"?([^"\s]+)"? "?([^"\s]+)"?\)', step)
+                self.assertTrue(pin, step)
+                # What install_toolchain.jl accepts
+                self.assertRegex(pin.group(1), r'^package_windows\.(x86_64|i686)\.v[0-9]+\.[0-9]+$')
+                self.assertRegex(pin.group(2), r'^[0-9a-f]{40}$')
+                pins.add(pin.groups())
+                self.assertIn("- JuliaCI/julia#v1:", step)
+                self.assertRegex(step, r'(?m)^          bash \.buildkite/utilities/windows/toolchain\.sh '
+                                       r'--root "\$\$\{TOOLCHAIN\}" ')
+                self.assertNotIn("sched_toolchain", step)
+        self.assertEqual(len(pins), 1, pins)
+        self.assertNotIn("docker#", output)
+        self.assertNotIn("juliapackaging/package-windows", output)
+
+    def test_windows_dump_count_matches_the_uploads(self):
+        # timeout.jl budgets its dumps of the test workers by JL_DUMP_COUNT, as the
+        # command cannot see the coreupload plugin's max_uploads
+        test = re.search(
+            r'^      - label: ":windows: test x86_64-w64-mingw32"\n'
+            r'.*?(?=^      - label:|^  - group:|\Z)',
+            render(), re.M | re.S,
+        ).group()
+        uploads = re.search(r'^              max_uploads: (\d+)$', test, re.M)
+        count = re.search(r'^          JL_DUMP_COUNT: "(\d+)"$', test, re.M)
+        self.assertTrue(uploads and count, test)
+        self.assertEqual(uploads.group(1), count.group(1))
+        # a slot for a worker, besides the test driver's
+        self.assertGreaterEqual(int(count.group(1)), 2)
 
     def test_optimized_i686_jobs(self):
         for source, build_env in (("schedule", {}), (None, EXTENDED_PR)):
@@ -269,15 +331,15 @@ class RenderLaunchPipelineTests(unittest.TestCase):
                         jobs[key[1]] = block
 
                 build = jobs["build_i686-linux-gnuopt"]
-                self.assertIn("/v8.8/package_linux.i686.tar.gz", build)
-                self.assertIn('rootfs_treehash: "58ec4d9a27f63c5512f2eddb2b401828c8af5910"', build)
+                self.assertIn("/v8.14/package_linux.i686.tar.gz", build)
+                self.assertIn('rootfs_treehash: "26c3228ee5de81261653334e3471a1ff65c536ee"', build)
                 self.assertIn('JULIA_CI_BUILD_MODE: "opt"', build)
                 self.assertIn("soft_fail: false", build)
 
                 for suffix, group in (("", "no-net"), ("net", "net")):
                     job = jobs[f"test_i686-linux-gnuopt{suffix}"]
-                    self.assertIn("/v8.5/tester_linux.i686.tar.gz", job)
-                    self.assertIn('rootfs_treehash: "732df9bae7e11ac7c03bd6bd4f15027750552057"', job)
+                    self.assertIn("/v8.14/tester_linux.i686.tar.gz", job)
+                    self.assertIn('rootfs_treehash: "dadccd1d8e59d17633a8dc689acdf0a2165b27cd"', job)
                     self.assertIn(f'i686_GROUP: "{group}"', job)
                     self.assertIn("soft_fail: true", job)
                     self.assertIn('depends_on:\n          - "build_i686-linux-gnuopt"', job)
@@ -336,17 +398,20 @@ class RenderLaunchPipelineTests(unittest.TestCase):
             self.assertEqual(output.count('group: "RISC-V Build (Allow Fail)"'), 1)
             for triplet in ("riscv64-linux-gnu", "riscv64-linux-gnuopt"):
                 trigger = deferred_trigger(output, triplet)
-                self.assertIn(depends_on(f"build_{triplet}"), trigger)
                 self.assertIn(f'PUBLISH_TARGET: "{triplet}"', trigger)
                 self.assertIn('JULIA_CI_PRIORITY: "1"', trigger)
                 self.assertNotIn("PUBLISH_SCHEDULED", trigger)
+                if build_env["BUILDKITE_BRANCH"].startswith("release-"):
+                    self.assertIn(depends_on(f"build_{triplet}"), trigger)
+            self.assertNotIn("PUBLISH_SCHEDULED", publish)
+            if not build_env["BUILDKITE_BRANCH"].startswith("release-"):
+                continue  # tags wait for the whole build, see below
             # Each optimized platform's publish waits for its own tests
             self.assertIn(depends_on("build_x86_64-linux-gnuopt", "test_x86_64-linux-gnuopt"), publish)
             self.assertIn(depends_on("build_i686-linux-gnuopt", "test_i686-linux-gnuopt",
                                      "test_i686-linux-gnuoptnet"), publish)
             for triplet in NOGPL_TRIPLETS:
                 self.assertIn(depends_on(f"build_{triplet}"), publish)
-            self.assertNotIn("PUBLISH_SCHEDULED", publish)
 
         # master (which gets them from the schedule), and release-like
         # branches outside julia-ci, do not.
@@ -357,6 +422,45 @@ class RenderLaunchPipelineTests(unittest.TestCase):
             self.assertNotIn('group: "no_GPL"', output)
             self.assertNotIn('group: "Optimized Build"', output)
             self.assertNotIn('group: "RISC-V Build (Allow Fail)"', output)
+
+    def test_release_tags_publish_once_the_whole_build_passes(self):
+        # A platform published for one commit cannot be replaced by another
+        # commit's, so a release only publishes once its whole build passed:
+        # until then, the tag can still be moved to a fixed commit.
+        gated_groups = ("Build", "Check", "Test", "Allow Fail", "no_GPL", "Optimized Build",
+                        "Optimized Tests", "RISC-V Build (Allow Fail)")
+        for build_env in ({"BUILDKITE_TAG": "v1.14.0", "BUILDKITE_BRANCH": "v1.14.0"},
+                          {"BUILDKITE_BRANCH": "v1.14.0-beta1"}):
+            with self.subTest(env=build_env):
+                output = render(BUILDKITE_PIPELINE_SLUG="julia-ci", **build_env)
+                gate = job_keys(output, *gated_groups)
+                for key in ("build_x86_64-linux-gnu", "test_aarch64-apple-darwin", "doctest",
+                            "source_dist", "test_x86_64-linux-gnuopt", "build_riscv64-linux-gnu"):
+                    self.assertIn(key, gate)
+                deps = trigger_dependencies(output)
+                self.assertEqual(len(deps), len(PUBLISHED_TRIPLETS + NOGPL_TRIPLETS + ALL_OPT_TRIPLETS) + 3)
+                riscv = {"build_riscv64-linux-gnu", "build_riscv64-linux-gnuopt"}
+                for target, keys in deps.items():
+                    # A soft-failing build's own trigger skips the other
+                    # soft-failing builds, which would wait for it in turn.
+                    others = riscv - {f"build_{target}"} if target.startswith("riscv64") else set()
+                    self.assertEqual(keys, [k for k in gate if k not in others], target)
+
+        # The partial builds of a release wait for everything they build.
+        for extra in ({"NOGPL_ONLY": "true"}, {"OPT_ONLY": "true"},
+                      {"ONLY_TRIPLETS": "x86_64-linux-gnuassert, i686-linux-gnuopt"}):
+            with self.subTest(env=extra):
+                output = render(BUILDKITE_PIPELINE_SLUG="julia-ci", BUILDKITE_BRANCH="v1.14.0", **extra)
+                gate = job_keys(output, *gated_groups)
+                self.assertTrue(gate)
+                for target, keys in trigger_dependencies(output).items():
+                    self.assertEqual(keys, gate, target)
+
+        # Release branches publish nightlies, each platform as soon as it is ready.
+        deps = trigger_dependencies(render(BUILDKITE_PIPELINE_SLUG="julia-ci",
+                                           BUILDKITE_BRANCH="release-1.14"))
+        self.assertEqual(deps["x86_64-linux-gnu"], ["build_x86_64-linux-gnu", "test_x86_64-linux-gnu"])
+        self.assertEqual(deps["x86_64-linux-gnunogpl"], ["build_x86_64-linux-gnunogpl"])
 
     def test_nogpl_only(self):
         output = render(BUILDKITE_PIPELINE_SLUG="julia-ci", BUILDKITE_BRANCH="v1.13.1",
@@ -416,11 +520,11 @@ class RenderLaunchPipelineTests(unittest.TestCase):
                          ["Build", "Test", "Optimized Build", "Optimized Tests", "Publish"])
         self.assertEqual(set(re.findall(r'TRIPLET: "([^"]+)"', output)),
                          {"x86_64-linux-gnuassert", "i686-linux-gnuopt"})
-        self.assertIn(depends_on("build_x86_64-linux-gnuassert", "test_x86_64-linux-gnuassert",
-                                 "test_x86_64-linux-gnuassertrr", "test_x86_64-linux-gnuassertrr-net"),
-                      output)
-        self.assertIn(depends_on("build_i686-linux-gnuopt", "test_i686-linux-gnuopt",
-                                 "test_i686-linux-gnuoptnet"), output)
+        gate = ["build_x86_64-linux-gnuassert", "test_x86_64-linux-gnuassert",
+                "test_x86_64-linux-gnuassertrr", "test_x86_64-linux-gnuassertrr-net",
+                "build_i686-linux-gnuopt", "test_i686-linux-gnuopt", "test_i686-linux-gnuoptnet"]
+        self.assertEqual({target: sorted(keys) for target, keys in trigger_dependencies(output).items()},
+                         {"x86_64-linux-gnuassert": sorted(gate), "i686-linux-gnuopt": sorted(gate)})
         for job in ("doctest", "gcext", "juliac", "ttfx", "docs"):
             self.assertNotIn(f'"{job}"', output)
         self.assertNotIn('group: "Runtime benchmarks"', output)
@@ -578,7 +682,7 @@ class RenderLaunchPipelineTests(unittest.TestCase):
         self.assertIn('pipeline.slug == "julia-pr" || pipeline.slug == "julia-ci"', group)
         self.assertIn('queue: "launch"', group)
         # Not part of the scheduled workloads
-        self.assertNotIn('group: "Runtime benchmarks"', render(source="schedule"))
+        self.assertNotIn("runtime_benchmarks_launch.sh", render(source="schedule"))
 
     def test_schedule_measures_the_optimized_build_on_ttfx(self):
         output = render(source="schedule", BUILDKITE_PIPELINE_SLUG="julia-ci")
@@ -598,6 +702,40 @@ class RenderLaunchPipelineTests(unittest.TestCase):
         # Not on labeled pull requests, nor on per-commit builds
         for build_env in (EXTENDED_PR, {}):
             self.assertNotIn("TTFX opt", render(**build_env))
+
+    def test_source_build_benchmarks(self):
+        # The schedule compares with the regular build of the same commit, a
+        # labeled pull request with its merge-base built from source
+        for source, build_env, base in (("schedule", {}, "commit"), (None, EXTENDED_PR, "src"),
+                                        (None, SOURCE_PR, "src")):
+            output = render(source=source, BUILDKITE_PIPELINE_SLUG="julia-ci", **build_env)
+            builds = ["build_x86_64-linux-gnusrcassert", "build_aarch64-apple-darwinsrc"]
+            deps = ["build_aarch64-apple-darwinsrc"]
+            if base == "src":
+                builds.append("build_aarch64-apple-darwinsrc_merge_base")
+                deps.append("build_aarch64-apple-darwinsrc_merge_base")
+                merge_base = re.search(r'^      - label: ":macos: build aarch64-apple-darwinsrc merge-base"\n'
+                                       r'.*?(?=^      - |^  - group:|\Z)', output, re.M | re.S).group()
+                self.assertIn("utilities/build_julia_merge_base.sh", merge_base)
+                self.assertIn(re.search(r'MAKE_FLAGS: "[^"]*"', build_step(output, "aarch64-apple-darwinsrc")).group(),
+                              merge_base)
+            self.assertEqual(job_keys(output, "Source Build"), builds)
+            # On a pull request, next to the launch steps
+            for group, label, key, var in (
+                    ("TTFX", "TTFX src", "ttfx_src", "TTFX_BASE"),
+                    ("Runtime benchmarks", "Runtime benchmarks src", "runtime_benchmarks_src", "RTB_BASE")):
+                self.assertEqual(output.count(f'group: "{group}"'), 1)
+                self.assertEqual(job_keys(output, group), [f"{key}_aarch64-apple-darwin"])
+                step = re.search(
+                    rf'^      - label: ":macos: {label} aarch64-apple-darwin"\n'
+                    r'.*?(?=^      - |^  - group:|\Z)', output, re.M | re.S,
+                ).group()
+                self.assertIn("depends_on:\n" + "".join(f'          - "{d}"\n' for d in deps), step)
+                self.assertIn('TRIPLET: "aarch64-apple-darwinsrc"', step)
+                self.assertIn(f'{var}: "{base}"', step)
+                self.assertIn("soft_fail: true", step)
+                self.assertNotIn("github_commit_status", step)
+        self.assertNotIn("darwinsrc", render())
 
     def test_publish_dependencies_exist(self):
         for source, build_env in ((None, {}), ("schedule", {}),
@@ -631,6 +769,19 @@ class RenderLaunchPipelineTests(unittest.TestCase):
 
         for group in ("Source Build", "Coverage"):
             self.assertNotIn(f'group: "{group}"', render())
+
+    def test_source_build_label_adds_only_the_source_builds(self):
+        output = render(**SOURCE_PR)
+        for group in ("Source Build", "Source Tests (Allow Fail)"):
+            self.assertEqual(output.count(f'group: "{group}"'), 1)
+        for group in ("no_GPL", "Optimized Build", "RISC-V Build (Allow Fail)", "Coverage"):
+            self.assertNotIn(f'group: "{group}"', output)
+        self.assertEqual(publish_group(output), publish_group(render()))
+        # With the coverage label too
+        output = render(BUILDKITE_PULL_REQUEST="123",
+                        BUILDKITE_PULL_REQUEST_LABELS="needs source build,needs coverage CI")
+        for group in ("Source Build", "Coverage"):
+            self.assertEqual(output.count(f'group: "{group}"'), 1)
 
     def test_coverage_ci_label_adds_only_coverage(self):
         output = render(BUILDKITE_PULL_REQUEST="123",

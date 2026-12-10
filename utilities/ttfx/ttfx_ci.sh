@@ -20,8 +20,11 @@ source .buildkite/utilities/build_envs.sh
 TTFX_THREADS="${TTFX_THREADS:-4}"
 export JULIA_CPU_THREADS="${TTFX_THREADS}"
 
-# An optimized build's OS is macosopt
-if [[ "${OS%opt}" != "macos" ]]; then
+# The base build is always a regular one, also when the head is an optimized
+# (macosopt) or from-source (macossrc) build
+BASE_OS="${OS%opt}"
+BASE_OS="${BASE_OS%src}"
+if [[ "${BASE_OS}" != "macos" ]]; then
     echo "The TTFX job only knows how to re-sign and run macOS builds (got ${TRIPLET})" >&2
     exit 1
 fi
@@ -66,7 +69,9 @@ TTFX_RELEASES_URL="${TTFX_RELEASES_URL:-https://julialang-s3.julialang.org/bin}"
 TTFX_LATEST_RELEASE_API="${TTFX_LATEST_RELEASE_API:-https://api.github.com/repos/JuliaLang/julia/releases/latest}"
 TTFX_VERSIONS_URL="${TTFX_VERSIONS_URL:-${TTFX_RELEASES_URL}/versions.json}"
 # "commit": compare with the regular build of this build's own commit rather than with
-# the merge-base (the nightly optimized build, pipelines/main/misc/ttfx/ttfx_opt.yml)
+# the merge-base (the nightly optimized build, pipelines/main/misc/ttfx/ttfx_opt.yml).
+# "src": compare with the merge-base built from source (a pull request's from-source
+# build, pipelines/main/misc/ttfx/ttfx_src.yml).
 TTFX_BASE="${TTFX_BASE:-}"
 
 rm -rf "${TTFX_DIR}"
@@ -109,9 +114,7 @@ install_julia() {
 
 # The base tarball of a commit: staged by julia-ci below the commit sha, already promoted
 # to the nightlies, or staged by julia-pr when the commit is on a pull request's branch.
-# All are readable anonymously. The base is always a regular build, also when the head
-# is an optimized one.
-BASE_OS="${OS%opt}"
+# All are readable anonymously.
 fetch_base_build() {
     local commit="$1" out="$2"
     local short="${commit:0:${SHORT_COMMIT_LENGTH}}"
@@ -174,7 +177,9 @@ else
     echo "--- Download the julia build under test (${SHORT_COMMIT})"
     buildkite-agent artifact download --step "build_${TRIPLET}" "${UPLOAD_FILENAME}.tar.gz" .
     install_julia "${UPLOAD_FILENAME}.tar.gz" head
-    HEAD_NOTE="${TRIPLET}"
+    # shellcheck source=SCRIPTDIR/../build_note.sh
+    source .buildkite/utilities/build_note.sh
+    HEAD_NOTE="$(build_note)"
 fi
 HEAD_JULIA="${ARMS_DIR}/head/bin/julia"
 
@@ -197,6 +202,16 @@ elif [[ "${TTFX_BASE}" == "commit" ]]; then
     BASE_BRANCH="${BUILDKITE_BRANCH:-master}"
     MERGE_BASE="$(git rev-parse HEAD)"
     echo "--- Comparing against the regular ${BASE_BRANCH} build of this commit"
+elif [[ "${TTFX_BASE}" == "src" ]]; then
+    echo "--- Fetch the from-source build of the merge-base"
+    # shellcheck source=SCRIPTDIR/../src_merge_base.sh
+    source .buildkite/utilities/src_merge_base.sh
+    fetch_src_merge_base "${TTFX_DIR}/base.tar.gz"
+    echo "merge-base: ${MERGE_BASE}"
+    MODE="compare"
+    BASE_NOTE="the ${BASE_BRANCH} merge-base built from source"
+    install_julia "${TTFX_DIR}/base.tar.gz" base
+    ARMS=( "base=${ARMS_DIR}/base" "head=${ARMS_DIR}/head" )
 elif [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "julia-pr" && "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]]; then
     BASE_BRANCH="${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-master}"
     echo "--- Find the merge-base with ${BASE_BRANCH}"
@@ -213,7 +228,7 @@ base_unavailable_status=1
 if [[ "${SELF_TEST}" == true ]]; then
     base_unavailable_status="${SELF_TEST_INCONCLUSIVE}"
 fi
-if [[ -n "${MERGE_BASE}" ]]; then
+if [[ -n "${MERGE_BASE}" && "${TTFX_BASE}" != "src" ]]; then
     MODE="compare"
     built="$(nearest_built_commit "${MERGE_BASE}")"
     if [[ -n "${built}" && "${built}" != "${MERGE_BASE}" ]]; then
@@ -303,7 +318,7 @@ elif [[ "${BUILDKITE_PIPELINE_SLUG:-}" == "julia-ci" && -z "${TTFX_RELEASE}" ]];
 fi
 compare_args=( --results "${TTFX_DIR}/results.json" --startup "${TTFX_DIR}/startup.json" --meta "${TTFX_DIR}/results-meta.json"
                --head head --report "${TTFX_DIR}/report.md" --json "${TTFX_DIR}/compare.json"
-               --title "TTFX benchmarks: ${HEAD_NOTE}" --url "${BUILDKITE_BUILD_URL:-}#${BUILDKITE_JOB_ID:-}" )
+               --title "TTFX benchmarks (${HEAD_NOTE})" --url "${BUILDKITE_BUILD_URL:-}#${BUILDKITE_JOB_ID:-}" )
 if [[ -n "${PERF_REF}" ]]; then
     compare_args+=( --perf-url "https://perf.julialang.org/?tab=commit&c=${PERF_REF}" )
 fi

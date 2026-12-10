@@ -70,11 +70,18 @@ MAPPINGS=(
     "julia-${VERSION}-win64.exe              winnt/x64/${MAJMIN}      winnt/x64/${MAJMIN}"
     "julia-${VERSION}-win64.zip              winnt/x64/${MAJMIN}      winnt/x64/${MAJMIN}"
     "julia-${VERSION}-win64.tar.gz           winnt/x64/${MAJMIN}      winnt/x64/${MAJMIN}"
-    "julia-${VERSION}-win32.exe              winnt/x86/${MAJMIN}      winnt/x86/${MAJMIN}"
-    "julia-${VERSION}-win32.zip              winnt/x86/${MAJMIN}      winnt/x86/${MAJMIN}"
-    "julia-${VERSION}-win32.tar.gz           winnt/x86/${MAJMIN}      winnt/x86/${MAJMIN}"
     "julia-${VERSION}-freebsd-x86_64.tar.gz  freebsd/x86_64/${MAJMIN} freebsd/x64/${MAJMIN}"
 )
+
+# 32-bit Windows was dropped in Julia 1.14; older release branches still
+# publish it, and this script (loaded from main) promotes their tags too.
+if [[ "$(printf '%s\n' "${MAJMIN}" 1.14 | sort -V | head -n1)" != "1.14" ]]; then
+    MAPPINGS+=(
+        "julia-${VERSION}-win32.exe          winnt/x86/${MAJMIN}  winnt/x86/${MAJMIN}"
+        "julia-${VERSION}-win32.zip          winnt/x86/${MAJMIN}  winnt/x86/${MAJMIN}"
+        "julia-${VERSION}-win32.tar.gz       winnt/x86/${MAJMIN}  winnt/x86/${MAJMIN}"
+    )
+fi
 
 # Every binary tarball has a companion on Julia trees supporting the target.
 # Include it in release promotion, provenance checks and checksum manifests.

@@ -90,6 +90,29 @@ echo "/dev/disk1 1000000000 0 $(cat {self.free}) 1% /"
         out, _ = reaper.communicate()
         self.assertIn("Deleting core dump ./test/julia-pid5.core: already kept 4", out)
 
+    def test_reaper_keeps_all_cores_of_a_timeout(self):
+        marker = Path(self.tmp.name) / "teardown"
+        self.env["JL_TEARDOWN_MARKER"] = str(marker)
+        first = [self.core(f"julia-pid{i}.core") for i in range(1, 5)]
+        reaper = self.bash("reap_core_dumps")
+
+        time.sleep(1)
+        late = self.core("julia-pid5.core")
+        self.wait_for(lambda: not late.exists())
+
+        # Once the tests time out, the cores of the hung processes stay
+        marker.touch()
+        hung = [self.core(f"julia-pid{i}.core") for i in range(6, 12)]
+        time.sleep(6)
+        self.assertTrue(all(core.exists() for core in first + hung))
+
+        # within the disk space reserve
+        self.set_free_gib(10)
+        self.wait_for(lambda: not any(core.exists() for core in first[1:] + hung))
+        self.assertTrue(first[0].exists())
+        reaper.kill()
+        reaper.communicate()
+
     def test_reaper_keeps_the_reserve_free(self):
         first = self.core("julia-pid1.core")
         self.bash("reap_core_dumps")
@@ -112,6 +135,25 @@ echo "/dev/disk1 1000000000 0 $(cat {self.free}) 1% /"
         self.wait_for(lambda: not core.exists())
         self.core("julia.core")
         self.wait_for(lambda: not core.exists())
+
+    def test_reaper_watches_a_dump_folder(self):
+        # Windows: the dumps go to the WER LocalDumps folder, named *.dmp
+        dumps = Path(self.tmp.name) / "dumps"
+        dumps.mkdir()
+        self.env.update(CORE_DUMP_DIR=str(dumps), CORE_DUMP_NAME="*.dmp", MAX_CORE_DUMPS="1")
+        first = dumps / "julia.exe.1.dmp"
+        first.write_bytes(b"dump")
+        other = self.core("julia-pid1.core")
+        reaper = self.bash("reap_core_dumps")
+        time.sleep(1)
+        late = dumps / "julia.exe.2.dmp"
+        late.write_bytes(b"dump")
+        self.wait_for(lambda: not late.exists())
+        self.assertTrue(first.exists())
+        self.assertTrue(other.exists())
+        reaper.kill()
+        out, _ = reaper.communicate()
+        self.assertIn(f"Deleting core dump {late}: already kept 1", out)
 
     def test_reaper_stops_with_its_parent(self):
         # The reaper runs as a background job of a shell that then exits

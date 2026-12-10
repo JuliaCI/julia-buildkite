@@ -80,10 +80,10 @@ if [[ "${OS}" != windows* ]]; then
     # Tell timeout.jl to detach the process group, so we get core dumps from
     # each process.
     export JL_TERM_DETACH="true"
-    # On timeout, SIGTERM the test driver before core-dumping it, so that it
-    # can core-dump the (detached, otherwise unreachable) workers that are
-    # still running tests.  See the escalation pipeline in timeout.jl.
-    export JL_TERM_SIGTERM="true"
+    # On timeout, core-dump the test workers (detached, so out of reach of the
+    # group's SIGQUIT) before the test driver, which then still relays their
+    # backtraces.  See the escalation pipeline in timeout.jl.
+    export JL_DUMP_DETACHED="true"
 fi
 
 # Make sure that temp files and temp directories are created in a location that is
@@ -156,11 +156,6 @@ elif [[ "${USE_RR-}" == "" ]]; then
     elif [[ "${i686_GROUP-}" == "" ]]; then
         :
     fi
-
-    # Disable `Profile` on win32, as our backtraces are extremely slow.
-    if [[ "${OS}" == windows* && "${ARCH}" == "i686" ]]; then
-        TESTS_TO_SKIP+=( "Profile" )
-    fi
 else
     echo "ERROR: invalid value for USE_RR: ${USE_RR-}"
     exit 1
@@ -179,9 +174,16 @@ if [[ "${branch}" == release-* ]] || \
    [[ "${BUILDKITE_SOURCE:-}" == "schedule" ]]; then
     echo "On important branch '${branch}' or pipeline '${pipeline}': running all external stdlib tests"
 else
-    # Skip all external stdlibs that aren't in CHANGED_STDLIB_VERSIONS
+    # Skip the external stdlibs that neither changed nor depend on one that did: a bump
+    # of LinearAlgebra must also run the tests of SparseArrays, which uses it.
+    AFFECTED_STDLIBS=" "
+    if [[ -n "${CHANGED_STDLIB_VERSIONS:-}" ]]; then
+        # shellcheck disable=SC2086 # one argument per stdlib
+        AFFECTED_STDLIBS=" $(${JULIA_BINARY} --startup-file=no .buildkite/utilities/stdlib_dependents.jl ${CHANGED_STDLIB_VERSIONS} | tr '\n' ' ')"
+        echo "Changed stdlibs:${CHANGED_STDLIB_VERSIONS}; testing them and their dependents:${AFFECTED_STDLIBS}"
+    fi
     for stdlib_name in ${EXTERNAL_STDLIB_NAMES}; do
-        if [[ "${CHANGED_STDLIB_VERSIONS:-}" != *"$stdlib_name"* ]]; then
+        if [[ "${AFFECTED_STDLIBS}" != *" ${stdlib_name} "* ]]; then
             EXTERNAL_STDLIB_SKIP_LIST+=("$stdlib_name")
         fi
     done
@@ -224,15 +226,40 @@ fi
 
 # Show our core dump file pattern and size limit if we're going to be recording them
 if [[ -z "${USE_RR-}" ]]; then
+    JL_TEARDOWN_MARKER="$(mktemp -u "${TMPDIR:-/tmp}/teardown.XXXXXX")"
+    export JL_TEARDOWN_MARKER
     if [[ "${OS}" == windows* ]]; then
         ulimit -c unlimited
-    else
+        # for timeout.jl, which does not know MSYS paths
+        JL_TEARDOWN_MARKER="$(cygpath -m "${JL_TEARDOWN_MARKER}")"
+        # Set by the worker image (WER LocalDumps), for crashes and for the processes
+        # libuv dumps when sending them SIGQUIT.
+        DUMP_FOLDER="$(reg query 'HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps' //v DumpFolder 2>/dev/null |
+                       awk '$1 == "DumpFolder" { $1 = $2 = ""; sub(/^ +/, ""); sub(/\r$/, ""); print }')" || true
+        echo "Core dump folder:          ${DUMP_FOLDER:-none, dumps are not kept}"
+        if [[ -n "${DUMP_FOLDER}" ]]; then
+            CORE_DUMP_DIR="$(cygpath -u "${DUMP_FOLDER}")"
+            CORE_DUMP_NAME="*.dmp"
+            # where timeout.jl dumps the test workers and their children, for the
+            # coreupload plugin, which uploads only the oldest few: JL_DUMP_COUNT, as
+            # the step sets it next to the plugin's max_uploads (default 1), or a
+            # host's lower COREUPLOAD_MAX_UPLOADS
+            export JL_DUMP_FOLDER="${DUMP_FOLDER}"
+            JL_DUMP_COUNT="${JL_DUMP_COUNT:-1}"
+            if [[ -n "${COREUPLOAD_MAX_UPLOADS:-}" ]] && (( COREUPLOAD_MAX_UPLOADS < JL_DUMP_COUNT )); then
+                JL_DUMP_COUNT="${COREUPLOAD_MAX_UPLOADS}"
+            fi
+            export JL_DUMP_COUNT
+            export JL_DUMP_RESERVE_GIB="${CORE_DUMP_RESERVE_GIB:-20}"
+        fi
+    fi
+    if [[ "${OS}" != windows* || -n "${CORE_DUMP_DIR-}" ]]; then
         # shellcheck source=SCRIPTDIR/core_dumps.sh
         source .buildkite/utilities/core_dumps.sh
-        limit_core_dumps
+        [[ "${OS}" == windows* ]] || limit_core_dumps
         reap_core_dumps &
         CORE_REAPER_PID="$!"
-        echo "Core dumps kept:           the first ${MAX_CORE_DUMPS}, while ${CORE_DUMP_RESERVE_GIB} GiB of disk space is free"
+        echo "Core dumps kept:           the first ${MAX_CORE_DUMPS} and all after a timeout, while ${CORE_DUMP_RESERVE_GIB} GiB of disk space is free"
     fi
     if [[ "${OS}" == linux* || "${OS}" == "musl" ]]; then
         echo "Core dump pattern:         $(cat /proc/sys/kernel/core_pattern)"
@@ -253,6 +280,7 @@ fi
 if [[ -n "${CORE_REAPER_PID:-}" ]]; then
     kill "${CORE_REAPER_PID}" 2>/dev/null || true
     wait "${CORE_REAPER_PID}" 2>/dev/null || true
+    rm -f "${JL_TEARDOWN_MARKER}"
 fi
 
 echo "--- Upload results.json report"
