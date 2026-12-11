@@ -123,6 +123,13 @@ TOOLCHAIN_TEMP="${temp_win}" \
         # Git bash PWD arrives in Windows form, and bash would keep it as `pwd`. A C:/ path
         # breaks colon-separated lists such as PATH, so let bash derive it instead.
         Remove-Item env:PWD, env:OLDPWD -ErrorAction SilentlyContinue
+        # The commit message can take up much of the environment
+        # (MSYS2 programs share a 32 KB command-line budget)
+        if ($env:BUILDKITE_MESSAGE) {
+            $subject = ($env:BUILDKITE_MESSAGE -split "\r?\n", 2)[0]
+            if ($subject.Length -gt 1024) { $subject = $subject.Substring(0, 1024) }
+            $env:BUILDKITE_MESSAGE = $subject
+        }
         & $bash $cmdfile
         exit $LASTEXITCODE
     ' || status=$?
