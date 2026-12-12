@@ -164,6 +164,7 @@ else:
 | `ttfx/benchmark.log` | the driver's log |
 | `ttfx/logs/*.log` | full stdout and stderr of every subprocess that failed |
 | `ttfx/trace-compile.tar.gz` | `trace/<Package>-<Task>-<arm>.log`: the `--trace-compile --trace-compile-timing` lines of one extra run of the task script per task and arm, from its first marker to its last, after the timed runs of block 1 and not timed itself |
+| `ttfx/manifests.tar.gz` | `tasks/<arm>/<Package>/<Task>/Manifest.toml`, and the same under `tasks-stdlibs/` for the stdlibs-first copy: the package versions each arm resolved for each task, so a change in a task's series can be traced to a package release (its `packages_hash` changes) or to the build (it does not) |
 
 `load_times[1]` and `run_times[1]` are the cold numbers; `preload_times` holds, per repeat,
 the time from spawning the process to the script's first marker (the script reports when
