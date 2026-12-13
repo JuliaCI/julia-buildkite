@@ -188,11 +188,17 @@ function precompile_differs(times)
     return hi / lo > 1 + m.threshold && hi - lo >= m.floor
 end
 
-# Only the JIT object cache, so a second set of repeats starts as cold as the first did
-# without precompiling again.
+# Only the JIT object cache and any script cache image, so a second set of repeats starts
+# as cold as the first did without precompiling again.
 function clear_objcache!(depot::String)
     d = joinpath(depot, "cache")
     isdir(d) && rm(d; recursive = true)
+    # A Julia with a script cache (JuliaLang/julia#65489) builds one on the first run.
+    c = joinpath(depot, "compiled")
+    isdir(c) || return
+    for v in readdir(c; join = true)
+        rm(joinpath(v, "ScriptCache"); recursive = true, force = true)
+    end
 end
 
 # The depot goes first, followed by the arm's own stdlib caches. The default depot path
