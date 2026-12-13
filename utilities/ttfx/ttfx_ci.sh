@@ -85,8 +85,13 @@ upload_results() {
     if compgen -G "ttfx/trace/*.log" >/dev/null; then
         tar -czf ttfx/trace-compile.tar.gz -C ttfx trace
     fi
+    # The resolved manifests show which package versions each task measured
+    if [[ -d ttfx/work ]]; then
+        (cd ttfx/work && find . -path './tasks*' -name 'Manifest*.toml' | sed 's|^\./||' | sort |
+            tar -czf ../manifests.tar.gz -T -) || rm -f ttfx/manifests.tar.gz
+    fi
     local pattern
-    for pattern in "ttfx/*.json" "ttfx/*.md" "ttfx/*.log" "ttfx/trace-compile.tar.gz" "ttfx/logs/*.log"; do
+    for pattern in "ttfx/*.json" "ttfx/*.md" "ttfx/*.log" "ttfx/trace-compile.tar.gz" "ttfx/manifests.tar.gz" "ttfx/logs/*.log"; do
         if compgen -G "${pattern}" >/dev/null; then
             buildkite-agent artifact upload "${pattern}" || true
         fi
