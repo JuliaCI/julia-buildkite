@@ -28,10 +28,12 @@ case "${ARCH?}" in
         JULIA_CPU_TARGETS+=(
             # Absolute base x86_64 feature set
             "generic"
-            # Add sandybridge level (without xsaveopt) and that clones all functions
-            "sandybridge,-xsaveopt,clone_all"
-            # Add haswell level (without rdrnd) that is a diff of the sandybridge level
-            "haswell,-rdrnd,base(1)"
+            # Add sandybridge level (without xsaveopt and pclmul) and that clones all functions
+            "sandybridge,-xsaveopt,-pclmul,clone_all"
+            # Add haswell level that is a diff of the sandybridge level. Masking rdrnd, pclmul
+            # and fsgsbase leaves the x86-64-v3 feature set, so targets pinned to that level
+            # can use this clone.
+            "haswell,-rdrnd,-pclmul,-fsgsbase,base(1)"
             # A common baseline for modern x86-64 server CPUs
             "x86-64-v4,-rdrnd,base(1)"
         )
@@ -71,17 +73,16 @@ case "${ARCH?}" in
                 JULIA_CPU_TARGETS+=(
                     # Absolute base aarch64 feature set
                     "generic"
-                    # Cortex A57, Example: NVIDIA Jetson TX1, Jetson Nano
-                    "cortex-a57"
-                    # Cavium ThunderX2T99, a common server architecture
-                    "thunderx2t99"
-                    # NVidia Carmel, e.g. Jetson AGX Xavier; serves as a baseline for later architectures
-                    "carmel,clone_all"
+                    # Armv8.2 level with half-precision floats and LSE atomics, tuned for Neoverse N1,
+                    # that clones all functions. Masking dotprod, rcpc and ssbs also admits
+                    # Carmel, A64FX and Kunpeng 920.
+                    "neoverse-n1,-dotprod,-rcpc,-ssbs,clone_all"
                     # Apple M1
-                    "apple-m1,base(3)"
-                    # Vector-length-agnostic common denominator between Neoverse V1 and V2, recent Arm server architectures.
-                    # Disable little used rand and fpac features which would prevent matching on many systems.
-                    "neoverse-512tvb,-rand,-fpac,base(3)"
+                    "apple-m1,base(1)"
+                    # SVE level shared by Neoverse V1 and N2.
+                    # Masked features are unused by generated code and absent on some of these
+                    # systems (dit on Azure Cobalt 100 guests).
+                    "neoverse-v1,-rand,-dit,base(1)"
                 )
                 ;;
         esac
