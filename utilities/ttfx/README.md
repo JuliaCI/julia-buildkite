@@ -68,7 +68,7 @@ task script `TTFX_REPEATS` times (three) in fresh processes: the first run is th
 measurement, the later ones hit whatever caches the first populated. The script then runs
 `TTFX_REPEATS` more times with the GC disabled (see the artifact table below), and once
 in a copy of the project that has every stdlib added and loaded first (below). After the timed runs
-of block 1 the script runs once more per arm, not timed, tracing compilation from its
+of block 1 the script runs once more per arm, cold and not timed, tracing compilation from its
 first marker to its last as `@trace_compile` does (every method compiled, and how long
 it took; Julia 1.12 and later) and logging invalidations over the same span (below);
 the traces are the `trace-compile.tar.gz` artifact. The depot

@@ -646,6 +646,8 @@ function measure(arm::Arm, depot::String, proj::String, script::String, repeats:
     # Before the trace run, which would warm what this measures. Its packages are mostly
     # precompiled by now, in the same depot.
     s = stdlibs === nothing || status == "error" ? nothing : stdlibs_run(arm, depot, env, stdlibs..., timeout, logname; precompile)
+    # What a session compiles depends on what earlier ones cached, so the trace starts cold too
+    tracefile === nothing || clear_objcache!(depot)
     trace, inv = tracefile === nothing || isempty(r.load) ? (nothing, nothing) :
         trace_run(arm, env, proj, script, timeout, tracefile, logname)
     return (; status, error = status == "ok" ? nothing : r.err,
