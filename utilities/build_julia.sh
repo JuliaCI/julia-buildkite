@@ -102,6 +102,18 @@ for FLAG in "${MFLAGS[@]}"; do
     echo " -> ${FLAG}"
 done
 
+# A build that unwinds with framehop and builds framehopunwind from source (aarch64
+# `USE_BINARYBUILDER=0`) needs cargo, which the macOS agents and most rootfs images lack.
+# Julia versions without contrib/download_rust.sh have no framehop.
+if [[ -x contrib/download_rust.sh ]] && ! command -v cargo > /dev/null; then
+    FRAMEHOP_VARS="$(${MAKE} -s "${MFLAGS[@]}" print-USE_FRAMEHOP print-USE_BINARYBUILDER_FRAMEHOPUNWIND 2>/dev/null || true)"
+    if grep -qx "USE_FRAMEHOP=1" <<<"${FRAMEHOP_VARS}" &&
+       grep -qx "USE_BINARYBUILDER_FRAMEHOPUNWIND=0" <<<"${FRAMEHOP_VARS}"; then
+        echo "--- Download Rust"
+        contrib/download_rust.sh
+    fi
+fi
+
 # Stream-filter the build log, rewriting the build dir to [buildroot].  On Windows
 # the buildkite agent has no PTY, so this pipe is block-buffered: a long, nearly
 # silent step (e.g. the ~25 min libjulia-codegen.dll link) produces no visible
