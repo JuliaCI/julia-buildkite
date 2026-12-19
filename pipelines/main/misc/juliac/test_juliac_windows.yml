@@ -11,6 +11,7 @@ steps:
               version: "./.buildkite-external-version"
               repo_url: "https://github.com/JuliaCI/julia-buildkite"
         commands: |
+          set -euo pipefail # Windows agent's shell does not stop on failure by default
           # Download pre-built julia, extract into `usr/`
           buildkite-agent artifact download --step "build_${TRIPLET}" 'julia-*-windows-${ARCH?}.tar.gz' .
           mkdir -p ./usr
