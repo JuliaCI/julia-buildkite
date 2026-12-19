@@ -73,6 +73,7 @@ steps:
               version: '{{matrix.julia_version}}'
               arch: '{{matrix.julia_arch}}'
         commands: |
+          set -euo pipefail # Bail out on error (not the default on Windows)
           echo "--- Julia versioninfo"
           julia -e 'import InteractiveUtils; InteractiveUtils.versioninfo()'
 
@@ -158,6 +159,7 @@ steps:
               version: '{{matrix.julia_version}}'
               arch: '{{matrix.julia_arch}}'
         commands: |
+          set -euo pipefail # Bail out on error (not the default on Windows)
           echo "--- Julia versioninfo"
           julia -e 'import InteractiveUtils; InteractiveUtils.versioninfo()'
 
