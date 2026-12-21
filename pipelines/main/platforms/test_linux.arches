@@ -4,6 +4,8 @@ tester_linux           x86_64-linux-gnuassert     x86_64         x86_64         
 tester_linux           x86_64-linux-gnuassert     x86_64         x86_64         360        rr         v8.14         9a9c90f4967a788db36f48c9fb8c0c9bfa4f3c04    yes    .    .    19    .
 tester_linux           x86_64-linux-gnuassert     x86_64         x86_64         105        rr-net     v8.14         9a9c90f4967a788db36f48c9fb8c0c9bfa4f3c04    yes    2    6    3    16
 tester_linux           x86_64-linux-gnummtkconcurrent x86_64     x86_64         165        .          v8.14         9a9c90f4967a788db36f48c9fb8c0c9bfa4f3c04    .    .    .    22    96
+tester_linux           aarch64-linux-gnu          aarch64        aarch64        165        .          v8.14         6c552b9856386db27dd2ed365233fea2e15bbdd3    .    8    8    13    .
+
 
 # The rr jobs run only on master and release builds; pull requests test the assertion
 # build without rr.
