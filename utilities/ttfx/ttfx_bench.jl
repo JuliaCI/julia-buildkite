@@ -496,7 +496,9 @@ function instrument_task(proj::String)
     script = joinpath(proj, "task.jl")
     src = read(script, String)
     all(m -> count(m, src) == 1, PHASE_MARKERS) || return script, false
-    snapshot(name) = "$name = (Base.gc_num(), Base.cumulative_compile_time_ns())"
+    # not every julia counts load time
+    snapshot(name) = "$name = (Base.gc_num(), Base.cumulative_compile_time_ns(), " *
+                     "isdefined(Base, :cumulative_load_time_ns) ? Base.cumulative_load_time_ns() : nothing)"
     counters(name) = "__ttfx_ctr && ($name = __ttfx_counters())"
     src = replace(src,
         PHASE_MARKERS[1] => "begin " * snapshot("__ttfx_s1") * "; " * counters("__ttfx_c1") * "; " * PHASE_MARKERS[1] * " end",
@@ -530,7 +532,8 @@ function instrument_task(proj::String)
     __ttfx_gc_off && GC.enable(true)
     let stats(a, b) = (d = Base.GC_Diff(b[1], a[1]);
             "{\\"gc_time\\":\$(d.total_time / 1e9),\\"gc_pauses\\":\$(d.pause),\\"gc_full\\":\$(d.full_sweep),\\"allocd\\":\$(d.allocd)," *
-            "\\"compile_time\\":\$((b[2][1] - a[2][1]) / 1e9),\\"recompile_time\\":\$((b[2][2] - a[2][2]) / 1e9)}")
+            "\\"compile_time\\":\$((b[2][1] - a[2][1]) / 1e9),\\"recompile_time\\":\$((b[2][2] - a[2][2]) / 1e9)," *
+            "\\"load_time\\":\$(b[3] === nothing ? "null" : (b[3] - a[3]) / 1e9)}")
         println(stdout, "$STATS_PREFIX{\\"gc_off\\":\$__ttfx_gc_off,\\"gc_after_load\\":\$__ttfx_gc_after_load,\\"t1\\":\$__t1,\\"load\\":",
                 stats(__ttfx_s1, __ttfx_s2), ",\\"run\\":", stats(__ttfx_s2r, __ttfx_s3), "}")
     end
@@ -866,6 +869,14 @@ ms(x) = x === nothing ? "–" : string(round(Int, 1000x))
 secs(x) = x === nothing ? "–" : @sprintf("%.2fs", x)
 cold(v) = isempty(v) ? nothing : v[1]
 cold(v, key) = isempty(v) ? nothing : v[1][key]
+# The fastest repeat after the first, which is the one compared, and how much of it a stat was.
+warm(v) = length(v) < 2 ? nothing : argmin(i -> v[i], 2:length(v))
+function warm_percent(r, key)
+    i = warm(r.run_times)
+    (i === nothing || i > length(r.run_stats)) && return "–"
+    x = r.run_stats[i][key]
+    return x === nothing ? "–" : string(round(Int, 100x / r.run_times[i]))
+end
 
 mega(x) = x === nothing ? "–" : string(round(Int, x / 1e6))
 instructions(::Nothing) = nothing
@@ -893,7 +904,10 @@ function log_columns(armwidth::Int, instrumented::Bool, stdlibs::Bool)
                        ("compile (ms)", "run", 5, r -> ms(cold(r.run_stats, "compile_time"))),
                        ("compile (ms)", "recomp", 6, r -> ms(cold(r.run_stats, "recompile_time"))),
                        ("gc (ms)", "load", 5, r -> ms(cold(r.load_stats, "gc_time"))),
-                       ("gc (ms)", "run", 5, r -> ms(cold(r.run_stats, "gc_time")))])
+                       ("gc (ms)", "run", 5, r -> ms(cold(r.run_stats, "gc_time"))),
+                       ("warm run", "ms", 5, r -> (i = warm(r.run_times); ms(i === nothing ? nothing : r.run_times[i]))),
+                       ("warm run", "comp%", 5, r -> warm_percent(r, "compile_time")),
+                       ("warm run", "load%", 5, r -> warm_percent(r, "load_time"))])
     end
     if COUNTERS[]
         push!(cols, ("instructions (M)", "precomp", 7, r -> mega(instructions(r.precompile_counters))))

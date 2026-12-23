@@ -64,7 +64,7 @@ Every task is measured `TTFX_BLOCKS` times per arm, the arm order reversed on al
 blocks (`base head head base`), so drift over the hour lands on both arms alike. Each
 sample clears compiled code and the JIT object cache, precompiles once, loads the
 project's packages once in an untimed process (and clears the object cache again), then runs the
-task script `TTFX_REPEATS` times (three) in fresh processes: the first run is the cold
+task script `TTFX_REPEATS` times (five) in fresh processes: the first run is the cold
 measurement, the later ones hit whatever caches the first populated. The script then runs
 `TTFX_REPEATS` more times with the GC disabled (see the artifact table below), and once
 in a copy of the project that has every stdlib added and loaded first (below). After the timed runs
@@ -174,7 +174,8 @@ sample per record, take the minimum over blocks for a task. On a pull request it
 after block 1, as is `precompile_time_stdlibs`, unless the task precompiled again.
 `load_stats` and `run_stats` hold, per repeat, what `@time` reports besides wall time for
 that phase: `gc_time`, `gc_pauses`, `gc_full`, `allocd` (bytes), `compile_time` and
-`recompile_time` (seconds). The driver gets them by running an instrumented copy of the
+`recompile_time` (seconds), and `load_time` (seconds, null on a julia that doesn't count
+it), the time spent loading packages and saved code. The driver gets them by running an instrumented copy of the
 task script (`task_ttfx.jl`, written next to `task.jl` in the arm's project copy) that
 snapshots the GC and compile-time counters at the script's `__t1`/`__t2`/`__t3` markers,
 with `Base.cumulative_compile_timing(true)` enabled as `@time` does. A script without
@@ -380,7 +381,7 @@ keep it apart for julia-ci-timing.
 ## Knobs
 
 Environment variables on the job: `TTFX_EXCLUDE` (default `exclude.txt`, or `none`),
-`TTFX_BLOCKS` (2), `TTFX_REPEATS` (3), `TTFX_THREADS` (4: the `JULIA_CPU_THREADS` of the
+`TTFX_BLOCKS` (2), `TTFX_REPEATS` (5), `TTFX_THREADS` (4: the `JULIA_CPU_THREADS` of the
 measured processes, whatever the host's width), `TTFX_STARTUP_RUNS` (30, or 0 to skip), `TTFX_STDLIBS` (`on`, or `off`), `TTFX_COUNTERS` (`on`, or `off`), `TTFX_PRECOMPILE_ONCE`
 (`on` on pull requests without the `needs TTFX check` label and on the self-test, `off`
 elsewhere), `TTFX_BASE_WAIT_MINUTES` (20),
