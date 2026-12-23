@@ -34,7 +34,7 @@ TTFX_DIR="$(pwd)/ttfx"
 TTFX_SNIPPETS_REPO="${TTFX_SNIPPETS_REPO:-https://github.com/tecosaur/Julia-TTFX-Snippets.git}"
 TTFX_SNIPPETS_REF="${TTFX_SNIPPETS_REF:-main}"
 TTFX_BLOCKS="${TTFX_BLOCKS:-2}"
-TTFX_REPEATS="${TTFX_REPEATS:-3}"
+TTFX_REPEATS="${TTFX_REPEATS:-5}"
 # Runs of `julia -e ''` per arm and block, before the tasks; 0 skips them
 TTFX_STARTUP_RUNS="${TTFX_STARTUP_RUNS:-30}"
 # Also load each task with every stdlib loaded first; "off" skips that run
