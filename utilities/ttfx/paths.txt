@@ -1,7 +1,10 @@
 # Paths a pull request must touch for the TTFX job to run without the `needs TTFX check`
 # label, one git pathspec per line (a directory covers everything below it), # comments.
-# The runtime and the compiler, and the loading and precompilation machinery.
+# The runtime, the compiler and lowering, the loading and precompilation machinery, and the
+# version bumps of the standard libraries that live in their own repositories.
 src/
 Compiler/
 base/loading.jl
 base/precompilation.jl
+JuliaLowering/src/
+stdlib/*.version

@@ -24,7 +24,7 @@ repository's `main` branch at job time; everything that runs them lives here.
 
 | pipeline | measured | mode |
 |---|---|---|
-| `julia-pr` (pull requests) | only when the pull request touches a path in `paths.txt` (`src/`, `Compiler/`, `base/loading.jl`, `base/precompilation.jl`), or has the `needs TTFX check` label | comparison: the pull request's build against the build of its merge-base (master's, or the base pull request's when stacked) |
+| `julia-pr` (pull requests) | only when the pull request touches a path in `paths.txt` (`src/`, `Compiler/`, `base/loading.jl`, `base/precompilation.jl`, `JuliaLowering/src/`, `stdlib/*.version`), or has the `needs TTFX check` label | comparison: the pull request's build against the build of its merge-base (master's, or the base pull request's when stacked) |
 | `julia-ci` (master, release branches) | every build | absolute: the build alone |
 | `julia-ci` (the daily schedule) | the optimized macOS aarch64 build | comparison: the optimized build against the regular build of the same commit |
 | `julia-ci` (the daily schedule) | the from-source macOS aarch64 build | comparison: the from-source build against the regular build of the same commit |
@@ -136,6 +136,17 @@ each task's fastest head sample over its fastest base sample. Thresholds are the
 regression; one that fails on both is listed in `compare.json` and left out of the
 verdict. A task stops at its first failed sample rather than finishing its blocks, and
 its log group is expanded with the failure in red.
+
+Two more differences count. A task's recompile time, which `load_stats` and `run_stats` hold
+for the first load and run, is a regression when it grows by `RECOMPILE_FLOOR` (0.05 s) in
+every block. It repeats to about a millisecond. The invalidated MethodInstances, counted once
+per task and arm in the untimed trace run, are judged over the suite: a regression when they grow
+by `INVALIDATIONS.total` (300) and in at least `INVALIDATIONS.tasks` (5) more tasks than they
+shrink in. A new method that invalidates code in Base often costs these tasks too little time to
+clear a threshold, while other packages pay for it. Tasks whose arms resolved different package
+versions are left out of the count. `compare.json` has the totals under `invalidations`, each
+task's counts under the same key of the task, and the recompile times as the metric `recompile`.
+An improvement is the mirror image of each.
 
 The job fails on any robust regression. The report is posted as a Buildkite annotation
 only when it has differences to show; a clean comparison leaves the green status, the
