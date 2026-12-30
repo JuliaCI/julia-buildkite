@@ -20,6 +20,10 @@
 # suite, such a difference counts only when load and run added together changed the same way.
 # The stdlibs-first suite counts with its GC time taken out only (see compare_suite).
 #
+# Two more differences count. A task's recompile time, spent compiling again what an
+# invalidation dropped, is judged on an absolute threshold. The invalidations are counted
+# once per task and arm and judged over the suite, as few of them show up in a task's time.
+#
 # Where the driver recorded retired instructions (--counters), their head/base ratios are
 # reported beside the times, per task as the metrics `<metric>_instructions` and over the
 # suite under the same keys, and never judged: nothing here counts them.
@@ -114,6 +118,26 @@ function instructions(r, key)
     c = get(r, key * "_counters", nothing)
     v = c isa AbstractDict ? get(c, "instructions", nothing) : nothing
     return v === nothing ? nothing : Float64(v)
+end
+
+# The recompile time of the first repeat's load and run together; nothing when the task has
+# no phase markers.
+function recompile_time(r)
+    ts = map(("load_stats", "run_stats")) do field
+        st = get(r, field, Any[])
+        isempty(st) || !(st[1] isa AbstractDict) ? nothing : get(st[1], "recompile_time", nothing)
+    end
+    return any(isnothing, ts) ? nothing : Float64(sum(ts))
+end
+
+# The MethodInstances invalidated in the load and run phases, from the one record of an arm
+# that has them; nothing when none has.
+function invalidated(recs)
+    for r in recs
+        inv = get(r, "invalidations", nothing)
+        inv isa AbstractDict && return Int(inv["load"]["invalidated"] + inv["run"]["invalidated"])
+    end
+    return nothing
 end
 
 const STARTUP = "julia/startup"
@@ -213,6 +237,18 @@ function compare_task(name, byarm, base, head, nblocks)
         elseif verdict == "improvement" || gverdict == "improvement"
             push!(out["improvements"], m.key)
         end
+    end
+    bv = recompile_time.(b); hv = recompile_time.(h)
+    if !any(isnothing, bv) && !any(isnothing, hv)
+        verdict = all(>=(RECOMPILE_FLOOR), hv .- bv) && minimum(hv) > maximum(bv) ? "regression" :
+                  all(>=(RECOMPILE_FLOOR), bv .- hv) && maximum(hv) < minimum(bv) ? "improvement" : "same"
+        out["metrics"]["recompile"] = Dict("base" => bv, "head" => hv, "verdict" => verdict)
+        verdict == "same" || push!(out[verdict * "s"], "recompile")
+    end
+    # Different package versions define different methods, so the counts are not comparable
+    ib = invalidated(b); ih = invalidated(h)
+    if length(hashes) == 1 && ib !== nothing && ih !== nothing
+        out["invalidations"] = Dict("base" => ib, "head" => ih)
     end
     # Instructions are reported, not judged
     for m in INSTRUCTIONS
@@ -368,6 +404,20 @@ function compare_suite(tasks, nblocks; precompile_once::Bool = false)
     return suite
 end
 
+# The invalidations summed over the tasks that have them for both arms; nothing when none
+# has.
+function compare_invalidations(tasks)
+    ts = [t["invalidations"] for t in tasks if haskey(t, "invalidations")]
+    isempty(ts) && return nothing
+    deltas = [t["head"] - t["base"] for t in ts]
+    up, down = count(>(0), deltas), count(<(0), deltas)
+    total = sum(deltas)
+    verdict = total >= INVALIDATIONS.total && up - down >= INVALIDATIONS.tasks ? "regression" :
+              -total >= INVALIDATIONS.total && down - up >= INVALIDATIONS.tasks ? "improvement" : "same"
+    return Dict("base" => sum(t["base"] for t in ts), "head" => sum(t["head"] for t in ts),
+                "n_tasks" => length(ts), "n_more" => up, "n_fewer" => down, "verdict" => verdict)
+end
+
 counts(s, verdict) = s["verdict"] == verdict && !get(s, "gc_moved", false) && !get(s, "startup_moved", false) &&
                      !get(s, "diagnostic", false)
 
@@ -401,24 +451,35 @@ function instructions_line(tasks, suite)
     return isempty(parts) ? "" : "Instructions (not judged): " * join(parts, "; ") * "."
 end
 
+signed(n) = (n > 0 ? "+" : "") * string(n)
+function invalidations_line(inv)
+    inv === nothing && return ""
+    s = "$(inv["base"]) → $(inv["head"]) ($(signed(inv["head"] - inv["base"]))), more in $(inv["n_more"]) and fewer in $(inv["n_fewer"]) of $(inv["n_tasks"]) tasks"
+    return "Invalidated method instances: " * (inv["verdict"] == "same" ? s : "**" * s * "**") * "."
+end
+
 const JUDGED = "https://github.com/JuliaCI/julia-buildkite/blob/main/utilities/ttfx/README.md#comparison-mode-pull-requests-julia-pr"
 
 links(opts) = (isempty(opts["url"]) ? "" : " · [job](" * opts["url"] * ")") *
               (isempty(opts["perf-url"]) ? "" : " · [perf.julialang.org](" * opts["perf-url"] * ")")
 
-function write_comparison(io, opts, meta, tasks, suite, nblocks)
+function write_comparison(io, opts, meta, tasks, suite, inv, nblocks)
     base, head = opts["base"], opts["head"]
-    nreg = sum(t -> length(t["regressions"]), tasks; init = 0) + count(s -> counts(s, "regression"), values(suite))
-    nimp = sum(t -> length(t["improvements"]), tasks; init = 0) + count(s -> counts(s, "improvement"), values(suite))
+    nreg = sum(t -> length(t["regressions"]), tasks; init = 0) + count(s -> counts(s, "regression"), values(suite)) +
+           (inv !== nothing && inv["verdict"] == "regression")
+    nimp = sum(t -> length(t["improvements"]), tasks; init = 0) + count(s -> counts(s, "improvement"), values(suite)) +
+           (inv !== nothing && inv["verdict"] == "improvement")
     note = isempty(opts["base-note"]) ? "" : ", " * opts["base-note"]
     link = links(opts)
     header = arm_desc(meta, head) * " vs " * arm_desc(meta, base) * note * " · " * string(count(t -> t["name"] != STARTUP, tasks)) *
              " tasks · " * string(nblocks) * " blocks (ABBA)" * link
     pnote = precompile_note(meta)
     inote = instructions_line(tasks, suite)
+    vnote = invalidations_line(inv)
     if nreg + nimp == 0
         println(io, opts["title"], ": no robust regressions or improvements. ", header)
         isempty(pnote) || println(io, "\n", pnote)
+        isempty(vnote) || println(io, "\n", vnote)
         isempty(inote) || println(io, "\n", inote)
         return nreg, nimp
     end
@@ -446,6 +507,7 @@ function write_comparison(io, opts, meta, tasks, suite, nblocks)
                 g === nothing ? "–" : marked(g) * (g["n_tasks"] == s["n_tasks"] ? "" : " (" * string(g["n_tasks"]) * (g["n_tasks"] == 1 ? " task)" : " tasks)")),
                 " | ±", pct(m.suite), " |")
     end
+    isempty(vnote) || println(io, "\n", vnote)
     isempty(inote) || println(io, "\n", inote)
     isempty(pnote) || println(io, "\n", pnote)
     for (title, field) in (("Regressions", "regressions"), ("Improvements", "improvements"),
@@ -459,6 +521,11 @@ function write_comparison(io, opts, meta, tasks, suite, nblocks)
         for (t, k) in rows
             if k in ("fails", "fixed")
                 println(io, "| ", t["name"], " | | | | ", t["note"], " | |")
+            elseif k == "recompile"
+                m = t["metrics"][k]
+                delta = join([(d > 0 ? "+" : "") * fmtr(d) * " s" for d in m["head"] .- m["base"]], ", ")
+                println(io, "| ", t["name"], " | recompile time | ", join(fmt.(m["base"]), ", "), " | ", join(fmt.(m["head"]), ", "),
+                        " | **", delta, "** | – |")
             else
                 m = t["metrics"][k]
                 moved = get(m, "startup_moved", false)
@@ -469,6 +536,17 @@ function write_comparison(io, opts, meta, tasks, suite, nblocks)
                         " | ", normal, " | ", gcoff, " |")
             end
         end
+    end
+    if inv !== nothing && inv["verdict"] != "same"
+        delta(t) = t["invalidations"]["head"] - t["invalidations"]["base"]
+        rows = sort!([t for t in tasks if haskey(t, "invalidations") && delta(t) != 0]; by = t -> -abs(delta(t)))
+        println(io, "\n### Invalidations, by task\n")
+        println(io, "| task | base | head | change |")
+        println(io, "|---|---|---|---|")
+        for t in first(rows, 10)
+            println(io, "| ", t["name"], " | ", t["invalidations"]["base"], " | ", t["invalidations"]["head"], " | ", signed(delta(t)), " |")
+        end
+        length(rows) > 10 && println(io, "\n", length(rows) - 10, " more in `compare.json`.")
     end
     return nreg, nimp
 end
@@ -515,12 +593,14 @@ function main()
 
     tasks = [compare_task(name, grouped[name], base, head, nblocks) for name in sort!(collect(keys(grouped)))]
     suite = compare_suite(tasks, nblocks; precompile_once = precompile_once(meta))
+    inv = compare_invalidations(tasks)
     nreg, nimp = open(opts["report"], "w") do io
-        write_comparison(io, opts, meta, tasks, suite, nblocks)
+        write_comparison(io, opts, meta, tasks, suite, inv, nblocks)
     end
     summary = Dict("base" => base, "head" => head, "blocks" => nblocks,
                    "verdict" => nreg > 0 ? "regression" : nimp > 0 ? "improvement" : "same",
                    "n_regressions" => nreg, "n_improvements" => nimp, "suite" => suite,
+                   "invalidations" => inv,
                    "tasks" => Dict(t["name"] => t for t in tasks))
     write(opts["json"], json_write(summary) * "\n")
     print(read(opts["report"], String))

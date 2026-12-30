@@ -18,3 +18,12 @@ const METRICS = [
     (key = "load_stdlibs", name = "load (stdlibs first)", threshold = 0.10, suite = 0.02, floor = 0.10),
     (key = "run_stdlibs",  name = "run (stdlibs first)",  threshold = 0.15, suite = 0.03, floor = 0.05),
 ]
+
+# Seconds of recompilation in the cold load and run that a task must gain or lose, in
+# every block. Many tasks recompile nothing, so there is no relative threshold.
+const RECOMPILE_FLOOR = 0.05
+
+# The invalidated MethodInstances the suite must gain or lose in total, and how many more
+# tasks must change that way than the other. The counts repeat exactly for a given build
+# and package versions, so these only set what is worth reporting.
+const INVALIDATIONS = (total = 300, tasks = 5)
